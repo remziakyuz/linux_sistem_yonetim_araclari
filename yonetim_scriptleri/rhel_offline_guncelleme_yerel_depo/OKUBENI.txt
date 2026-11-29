@@ -1,0 +1,589 @@
+OKUBENİ - offline-repo-hazirla.sh, paket-kur.sh ve uzak-calistir.sh
+24.11.2026
+
+1. Bu belge ne için
+
+Bu belge, proje dizininin betikler alt dizinindeki üç script'in ne yaptığını, nerede ve nasıl
+çalıştırıldığını anlatır. Script, içindeki komutları sırayla çalıştıran bir dosyadır.
+
+- Proje dizini: 
+- Script'lerin ve bu belgenin yeri: proje dizinindeki betikler/ dizini
+- Bu belgenin kaynağı: kaynak/okubeni.md
+- Belgenin anlattığı script sürümleri Bölüm 9'daki tablodadır.
+
+Her script'in kısa yardımı kendi içinde de vardır: bash SCRIPT_ADI -h
+
+2. Script'lere kısa bakış
+
+  ---------------------------------------------------------------------------------------------------
+  Script                               Nerede çalışır         Ne yapar
+  ------------------------------------ ---------------------- ---------------------------------------
+  offline-repo-hazirla.sh              Repo sunucusunda (Red  Tek bir hedef sunucunun paket listesine
+                                       Hat depolarına         göre güvenlik güncellemelerini indirir
+                                       erişebilen RHEL 9      ve bir dizini offline depoya çevirir.
+                                       sunucu)                
+
+  paket-kur.sh                         Paketlerin kurulacağı  Bir paket listesindeki paketleri,
+                                       RHEL 9 sunucuda        listede yazan sürümlerin aynısı ile
+                                                              kurar.
+
+  uzak-calistir.sh                     Yerel makinede (bu     paket-kur.sh dosyasını ve paket
+                                       dizinde)               listesini sunucuya kopyalar, orada
+                                                              çalıştırır, kayıtları buraya getirir.
+  ---------------------------------------------------------------------------------------------------
+
+Bu belgede geçen kelimeler:
+
+- Depo: Paketlerin durduğu ve yum / dnf komutlarının paket aldığı yer.
+- Offline depo: İnternete ya da Red Hat'e bağlı olmayan sunucuda kullanmak için bir dizinde
+  hazırlanan depo.
+- Hedef sunucu: Güncellemenin yapılacağı sunucu.
+- Paket listesi: Bir sunucuda yum list installed komutunun çıktısı. O sunucuda kurulu bütün
+  paketleri ve sürümlerini gösterir.
+- Güvenlik duyurusu: Red Hat'in bir güvenlik açığını ve onu kapatan paket sürümünü bildirdiği kayıt
+  (örnek: RHSA-2026:101253). Her duyurunun bir önem derecesi vardır: Critical, Important, Moderate,
+  Low.
+- Bağımlılık: Bir paketin çalışmak için ihtiyaç duyduğu başka paket.
+- Module stream: Aynı paketin farklı sürüm kolu (örnek: php:8.2).
+- Önizleme: Script'in hiçbir şey değiştirmeden, yapacağı işi göstermesi.
+- Çıkış kodu: Script bittiğinde verdiği sayı. 0 başarılı demektir; diğer sayılar sorunun türünü
+  gösterir. Script'ten hemen sonra echo $? ile görülür.
+
+3. Hangi iş için hangi script
+
+3.1 Bir sunucuyu offline depo ile güncellemek
+
+1.  Hedef sunucuda paket listesi alınır (Bölüm 4.1).
+2.  Liste repo sunucusuna kopyalanır.
+3.  Repo sunucusunda offline-repo-hazirla.sh çalıştırılır (Bölüm 5).
+4.  Oluşan dizin hedef sunucuya kopyalanır.
+5.  Hedef sunucuda dizindeki OKUBENI.txt dosyasında yazan adımlar uygulanır (Bölüm 5.7).
+
+3.2 Bir sunucuya, başka bir sunucudaki paketlerin aynısını kurmak
+
+1.  Örnek alınan sunucuda paket listesi alınır (Bölüm 4.1).
+2.  Yerel makinede uzak-calistir.sh önce --onizleme ile, sonra onsuz çalıştırılır (Bölüm 7). Bu
+    script paket-kur.sh dosyasını sunucuya kendisi kopyalar ve çalıştırır.
+3.  İstenirse paket-kur.sh sunucuya elle kopyalanıp orada doğrudan da çalıştırılabilir (Bölüm 6).
+
+4. Üç script için ortak bilgiler
+
+4.1 Paket listesi nasıl alınır
+
+Listesi alınacak sunucuda:
+
+    yum list installed > $(hostname)-yumlist.txt
+
+Oluşan dosya değiştirilmeden kullanılır. Dosya elle düzenlenirse script satırları tanımayabilir.
+
+4.2 Kayıt satırları
+
+Üç script de her adımı ekrana ve bir kayıt dosyasına yazar. Her satırın başında tarih, saat ve bir
+etiket vardır:
+
+  Etiket    Anlamı
+  --------- ---------------------------------------------------------
+  BILGI     Bilgi satırı.
+  YAPILDI   Adım yapıldı.
+  ATLANDI   Adım zaten yapılmış olduğu için yapılmadı.
+  UYARI     Script devam ediyor, ama satır okunmalı.
+  HATA      Sorun var. Script çoğu durumda bu satırdan sonra durur.
+
+Son satırlarda çıkış kodu ve kayıt dizininin yolu yazar.
+
+4.3 Tekrar çalıştırma
+
+Script'ler tekrar çalıştırılabilir. Zaten yapılmış iş yeniden yapılmaz, ATLANDI olarak gösterilir:
+kurulu paket yeniden kurulmaz, inmiş paket yeniden indirilmez, aynı içerikteki dosya yeniden
+kopyalanmaz.
+
+4.4 Aynı anda iki kez çalıştırma
+
+offline-repo-hazirla.sh ve paket-kur.sh aynı sunucuda aynı anda iki kez çalışmaz. İkinci çalıştırma
+"script zaten calisiyor" yazar ve çıkış kodu 2 ile durur.
+
+4.5 Yetki ve işletim sistemi
+
+offline-repo-hazirla.sh ve paket-kur.sh yalnızca RHEL 9 üzerinde ve root (sunucunun yönetici
+kullanıcısı) olarak çalışır. Değilse hiçbir şey yapmadan çıkış kodu 2 ile durur.
+
+5. offline-repo-hazirla.sh
+
+5.1 Amaç
+
+Red Hat depolarına erişebilen bir repo sunucusunda çalışır. Tek bir hedef sunucunun paket listesine
+bakar, o sunucu için gereken güvenlik güncellemelerini ve bunların bağımlılıklarını indirir, dizini
+offline depoya çevirir. Dizin elle hedef sunucuya taşınır. Hedefte yum update veya
+yum update PAKET_ADI ile güncelleme yapılır.
+
+Script hedef sunucuya bağlanmaz ve hedefte hiçbir şey değiştirmez. Çalıştığı repo sunucusunda da
+paket kurmaz, kaldırmaz.
+
+5.2 Çalışması için gerekenler
+
+- RHEL 9 repo sunucusu, root yetkisi.
+- Sunucuda etkin Red Hat depoları (örnek: BaseOS ve AppStream) ve bu depolarda güvenlik duyurusu
+  bilgisi.
+- Komutlar: dnf, rpm, python3, createrepo_c, modifyrepo_c. Son ikisi yoksa:
+  dnf install createrepo_c. Önizlemede bu ikisi gerekmez.
+- dnf download komutu (dnf-plugins-core paketi).
+- Python için python3-dnf, python3-gobject-base ve libmodulemd paketleri.
+- Red Hat imza anahtarı dosyası: /etc/pki/rpm-gpg/RPM-GPG-KEY-redhat-release
+- Hedef sunucunun güncel paket listesi.
+
+Eksik olan şey varsa script adını yazar ve durur.
+
+5.3 Kullanım
+
+    offline-repo-hazirla.sh -l HEDEF_LISTESI [-d DIZIN]
+                            [--kaynak-depo DESENLER]
+                            [--ucuncu-taraf DOSYA]
+                            [--seviye LISTE] [--onizleme] [-h]
+
+Seçenekler:
+
+- -l, --liste DOSYA: Hedef sunucunun paket listesi. Zorunludur. Yalnızca bir liste verilebilir.
+- -d, --dizin DIZIN: Offline depo dizini. Verilmezse /var/offline_update_repo kullanılır. Dizin tam
+  yol olmalı, en az iki seviye derinlikte olmalı (örnek: /var/depo_adi) ve adında yalnızca harf,
+  rakam, nokta, alt çizgi ve tire bulunmalıdır.
+- --kaynak-depo DESENLER: Kaynak olarak kullanılacak depoların kimlikleri. Virgülle ayrılır, * ve ?
+  kullanılabilir (örnek: 'rhel-9-*'). Verilmezse sunucudaki bütün etkin depolar kaynak olur. Depo
+  kimlikleri dnf repolist ile görülür.
+- --ucuncu-taraf DOSYA: Hedefte kurulu olan ama depolarda bulunmayan, Red Hat dışı olduğu onaylanan
+  paketlerin listesi. Her satırda bir ad.mimari bulunur (Bölüm 5.9).
+- --seviye LISTE: Seçilecek duyuruların önem dereceleri, virgülle ayrılır. Geçerli değerler:
+  Critical, Important, Moderate, Low. Verilmezse yalnızca Critical seçilir.
+- --onizleme: Hiçbir şey indirmez, depo oluşturmaz, depo dizinine dokunmaz. Seçimi, çözümü ve
+  indirme öncesi doğrulamayı yapar, sonucu gösterir.
+- -h, --help: Yardımı gösterir.
+
+Önizlemede de şunlar olur: dnf depo bilgisi tazelenir, /var/log/offline-repo/ altında kayıt dizini
+oluşur, geçici taklit hedef oluşur ve script bitince silinir.
+
+5.4 Örnekler
+
+Önce önizleme:
+
+    bash offline-repo-hazirla.sh -l websrv01-yumlist.txt --onizleme
+
+Depoyu hazırlama (yalnızca Critical):
+
+    bash offline-repo-hazirla.sh -l websrv01-yumlist.txt
+
+Critical ve Important birlikte, hedefe özel dizine:
+
+    bash offline-repo-hazirla.sh -l websrv01-yumlist.txt \
+         -d /var/offline_websrv01 --seviye Critical,Important
+
+Sunucuda Red Hat dışı depolar da etkinse (örnek: pgdg, couchbase):
+
+    bash offline-repo-hazirla.sh -l HEDEF-yumlist.txt \
+         --kaynak-depo 'rhel-9-*' --onizleme
+
+5.5 Script'in yaptığı işler (sırasıyla)
+
+1.  Seçenekleri, yetkiyi, gerekli komutları ve işletim sistemini kontrol eder.
+2.  Hedef listesini okur. Tanımadığı ya da yarım kalmış satır varsa durur. Listede glibc paketi
+    yoksa listeyi eksik sayar ve durur.
+3.  Kaynak depoları belirler. Kendi ürettiği offline depo bu sunucuda tanımlıysa onu kaynak olarak
+    kullanmaz.
+4.  Depo bilgisini tazeler (dnf makecache --refresh).
+5.  Seçim: Hedefte kurulu her paket için, seçilen önem derecesindeki duyurulara bakar. Her duyuru
+    için hedefteki sürümden yeni olan en düşük düzeltme sürümünü seçer. Bir paket için birden fazla
+    duyuru varsa hepsini kapatan sürümü seçer. Module stream paketlerinde yalnızca hedefte kurulu
+    stream'den seçer (örnek: hedefte php 8.2 varsa php 8.3 paketi seçilmez).
+6.  Taklit hedef: Hedefin paket listesinden, geçici bir dizinde hedefin paket veritabanının
+    kopyasını oluşturur (/var/lib/offline-repo-taklit.XXXXXX). Hiçbir paket kurulmaz. Repo
+    sunucusunun kendi paket veritabanına dokunulmaz.
+7.  Çözüm: Seçilen güncellemeleri bu taklit hedefte dnf'in kendi çözücüsüne çözdürür. Böylece
+    bağımlılıklar, yerine başka paket geçen paketler ve çakışmalar hedefteki dnf ile aynı şekilde
+    hesaplanır.
+8.  İndirme öncesi doğrulama: Taklit hedefte, yalnızca depoya girecek paketler görünürken yum update
+    dener. Sonuç çözümle bire bir aynı değilse hiçbir şey indirmeden durur.
+9.  Önizleme kipindeyse burada biter.
+10. Depo dizinine KULLANMAYIN.txt dosyasını koyar. Bu dosya, depo henüz hazır değil demektir.
+11. Dizinde bu çalışma için gerekmeyen eski paketleri DIZIN-eski/<tarih-saat>/ altına taşır
+    (silmez).
+12. Eksik paketleri indirir. Dizinde zaten olan paketi yeniden indirmez.
+13. Her paketin imzasını yalnızca Red Hat imza anahtarıyla kontrol eder. Sorunlu paketi depo dışına
+    alır ve durur.
+14. createrepo_c ile depo bilgisini oluşturur; module stream bilgisini (modules.yaml) ve duyuru
+    bilgisini (updateinfo.xml) depoya ekler. Paketler değişmediyse depo bilgisini yeniden üretmez.
+15. Oluşan depoyu okur ve içindeki paketlerin beklenen listeyle bire bir aynı olduğunu kontrol eder.
+16. Son doğrulama: Taklit hedefte, yalnızca oluşan depo ile yum update ve seçilen her paket için tek
+    tek yum update PAKET_ADI dener.
+17. Bütün doğrulamalar geçerse depo tanımını, OKUBENI.txt dosyasını ve diğer bilgi dosyalarını
+    yazar, KULLANMAYIN.txt dosyasını kaldırır.
+
+5.6 Oluşan dizin
+
+  ---------------------------------------------------------------------------------------------------
+  Dosya / dizin                       İçerik
+  ----------------------------------- ---------------------------------------------------------------
+  Packages/*.rpm                      Paketler
+
+  repodata/                           Depo bilgisi
+
+  offline-update.repo                 Hedef sunucu için depo tanımı
+
+  OKUBENI.txt                         Hedef sunucuda yapılacaklar
+
+  hedef-kontrol.sh                    Hedefin listeyle aynı olup olmadığını kontrol eden script
+                                      (değişiklik yapmaz)
+
+  hedef-paketler.txt                  Deponun hazırlandığı paket listesi
+
+  secilen-guncellemeler.txt           Hangi paketin hangi duyuru için seçildiği
+
+  paket-nedenleri.txt                 Depodaki her paketin neden eklendiği
+
+  kaldirilacak-paketler.txt           Güncellemede hedeften kaldırılacak paketler (varsa)
+
+  KULLANMAYIN.txt                     Varsa depo hazır değildir ya da doğrulamadan geçmemiştir. Depo
+                                      kullanılmaz.
+  ---------------------------------------------------------------------------------------------------
+
+Dizinde KULLANMAYIN.txt varsa veya offline-update.repo yoksa dizin hedefe taşınmaz.
+
+5.7 Hedef sunucuda yapılacaklar
+
+Aynı adımlar, doğru dizin yoluyla birlikte depo dizinindeki OKUBENI.txt dosyasında yazar. Aşağıda
+dizin /var/offline_update_repo kabul edilmiştir.
+
+1.  Dizini hedef sunucuda aynı yola kopyalayın. Başka bir yola koyarsanız offline-update.repo
+    içindeki baseurl satırını değiştirin.
+
+2.  Hedefin listeyle aynı olduğunu kontrol edin (değişiklik yapmaz):
+
+        bash /var/offline_update_repo/hedef-kontrol.sh
+
+    "SONUC: OK" yazmıyorsa devam etmeyin. Listeyi yeniden alın ve depoyu yeniden hazırlayın.
+
+3.  Depo tanımını kopyalayın:
+
+        cp /var/offline_update_repo/offline-update.repo /etc/yum.repos.d/
+
+4.  Önizleme yapın (hiçbir şey değişmez):
+
+        yum --disablerepo='*' --enablerepo=offline-update update --assumeno
+
+    Listelenen paketler paket-nedenleri.txt ile, kaldırılan paketler kaldirilacak-paketler.txt ile
+    aynı olmalıdır. Fark varsa veya hata çıkarsa durun.
+
+5.  Güncellemeyi yapın. Hepsi:
+
+        yum --disablerepo='*' --enablerepo=offline-update update
+
+    Tek paket (gereken diğer paketler kendiliğinden eklenir):
+
+        yum --disablerepo='*' --enablerepo=offline-update update PAKET_ADI
+
+6.  İlgili servisleri yeniden başlatın (örnek: systemctl restart php-fpm httpd). glibc, openssl,
+    systemd veya çekirdek güncellendiyse sunucuyu yeniden başlatın.
+
+5.8 Kurallar
+
+- Her hedef sunucu için ayrı dizin kullanılır (-d). Bir depo yalnızca listesi verilen hedef içindir,
+  başka sunucuda kullanılmaz.
+- Liste alındıktan sonra hedefte paket kurulur veya güncellenirse liste yeniden alınmalı ve depo
+  yeniden hazırlanmalıdır.
+- Kaynak depoların hepsinde güvenlik duyurusu bilgisi olmalıdır. Yoksa script durur, çünkü
+  "güncelleme yok" sonucuna güvenilemez.
+- Hedef listesindeki bir Red Hat paketinin sürümü depolarda bulunamazsa script durur.
+
+5.9 Sık görülen durumlar
+
+"kaynak depoda guvenlik duyurusu bilgisi (updateinfo) yok" (çıkış kodu 2): Sunucuda Red Hat dışı bir
+depo etkindir. Script etkin depoların adlarını yazar. --kaynak-depo ile yalnızca Red Hat depoları
+seçilir (örnek: --kaynak-depo 'rhel-9-*').
+
+"Depolarda bulunmayan paketler var" (çıkış kodu 3): Hedefte, kaynak depolarda hiç bulunmayan
+paketler kuruludur (örnek: izleme ya da güvenlik ajanları). Script bunları kayıt dizinindeki
+ucuncu-taraf-adaylari.txt dosyasına yazar. Yapılacak iş:
+
+1.  Dosyayı açıp her paketi inceleyin.
+2.  Hepsi gerçekten Red Hat dışı paketse aynı komutu --ucuncu-taraf DOSYA_YOLU ekleyerek yeniden
+    çalıştırın.
+3.  Aralarında Red Hat paketi varsa o paketin deposunu repo sunucusunda etkinleştirin.
+
+Script bu paketlerin bağımlılıklarını kontrol edemez. Bu yüzden hedefteki önizleme adımı (Bölüm 5.7,
+adım 4) atlanmamalıdır.
+
+"Hedef icin ... guvenlik guncellemesi yok" (çıkış kodu 0): Seçilen önem derecesinde hedef için
+güncelleme yoktur. Hiçbir şey indirilmez. Dizinde önceki çalışmadan kalan bir depo varsa script
+KULLANMAYIN.txt yazar ve depo tanımını kaldırır.
+
+"Hedef listesinde anlasilmayan ... satir var" (çıkış kodu 3): Liste dosyası yum list installed
+çıktısı değildir, kesilmiştir ya da elle değiştirilmiştir. Liste yeniden alınmalıdır.
+
+"dnf cozucusu hedef icin tutarli bir cozum bulamadi" (çıkış kodu 4): Hedef listesi eski olabilir.
+Liste yeniden alınıp yeniden denenir. Ayrıntı kayıt dizinindeki tum-sorunlar.txt dosyasındadır.
+
+İmza kontrolü başarısız (çıkış kodu 5): Sorunlu paket DIZIN-eski/<tarih-saat>-imza-sorunlu/ altına
+alınır. Script yeniden çalıştırıldığında paket yeniden indirilir.
+
+5.10 Kayıtlar
+
+Her çalıştırma için /var/log/offline-repo/<tarih-saat>/ dizini oluşur. Ana kayıt dosyası
+offline-repo-hazirla.log dosyasıdır. Aynı dizinde ara dosyalar da bulunur; en çok bakılanlar:
+
+  Dosya                       İçerik
+  --------------------------- ---------------------------------------
+  secilen-guncellemeler.txt   Seçilen paketler ve duyuruları
+  paket-nedenleri.txt         Depoya girecek her paketin nedeni
+  tum-uyarilar.txt            Bütün uyarılar
+  tum-sorunlar.txt            Script'i durduran sorunlar
+  ucuncu-taraf-adaylari.txt   Depolarda bulunmayan paketler (varsa)
+  dnf-indirme.txt             İndirme çıktısı
+  rpm-K.txt                   İmza kontrolü çıktısı
+
+5.11 Çıkış kodları
+
+  ---------------------------------------------------------------------------------------------------
+  Kod        Anlamı
+  ---------- ----------------------------------------------------------------------------------------
+  0          Başarılı (veya hedef için güncelleme yok)
+
+  1          Kullanım hatası (eksik veya yanlış seçenek)
+
+  2          Ortam sorunu (root değil, komut eksik, RHEL 9 değil, script zaten çalışıyor) veya kaynak
+             depolar uygun değil
+
+  3          Hedef listesi okunamadı, geçersiz, depolarla uyumsuz veya onaylanmamış Red Hat dışı
+             paket var
+
+  4          dnf ya da depo bilgisi hatası veya bağımlılık çözülemedi
+
+  5          Paket indirme hatası veya imza kontrolü başarısız
+
+  6          Depo oluşturma hatası
+
+  7          Doğrulama başarısız (yum update denemesi veya oluşan deponun kontrolü)
+  ---------------------------------------------------------------------------------------------------
+
+5.12 Bilinen sınırlar
+
+- Script, hedefte dnf ayarlarının RHEL varsayılanı olduğunu kabul eder. Hedefte /etc/dnf/dnf.conf
+  içinde exclude satırı veya sürüm kilidi (versionlock) varsa sonuç farklı olabilir.
+  hedef-kontrol.sh bu ayarları kontrol eder ve bildirir.
+- Red Hat dışı paketlerin bağımlılıkları kontrol edilemez. Bu paketler varsa hedefteki önizleme tek
+  gerçek kontroldür.
+- Biçimi doğru ama sonu kesik bir liste repo sunucusunda fark edilmeyebilir. Bu durum hedefte
+  hedef-kontrol.sh ile yakalanır.
+- Hedef en eski çekirdekle çalışıyorsa güncellemede kaldırılacak çekirdek, kaldirilacak-paketler.txt
+  dosyasındakinden farklı olabilir.
+- Düzeltmesi başka adlı bir pakette olan güncellemeler seçimde aranmaz.
+- Sürüm 5.2, deneme sunucusunda (172.16.210.150) baştan sona denendi. Gerçek repo sunucusunda
+  --kaynak-depo seçeneğiyle 24.11.2026 itibarıyla henüz denenmedi.
+
+6. paket-kur.sh
+
+6.1 Amaç
+
+Bir paket listesindeki paketleri, listede yazan sürümlerin aynısı ile çalıştığı sunucuya kurar.
+Amaç, bir sunucuyu başka bir sunucunun paketleriyle aynı hale getirmektir (örnek: deneme sunucusu
+hazırlamak).
+
+6.2 Kurallar
+
+- Yalnızca sunucuda hiç kurulu olmayan paketler kurulur.
+- Sunucuda kurulu olan paketlere dokunulmaz, güncellenmez. Sürümü listeden farklı olanlar yalnızca
+  raporlanır.
+- Her paket tam sürümüyle istenir. Depodaki daha yeni sürümler kurulmaz.
+- dnf, listedeki bir paketi kurabilmek için kurulu bir paketi yükseltmek zorundaysa buna yalnızca
+  yükseltilen sürüm listedeki sürümün aynısı ise izin verilir. --hic-yukseltme ile bu da yasaklanır.
+- dnf'in planında listede olmayan bir sürüm, paket kaldırma, sürüm düşürme veya yeniden kurma varsa
+  script hiçbir şey kurmadan durur.
+- Depoda tam sürümü bulunmayan paketler atlanır ve raporlanır.
+- Listedeki paketler bir module stream'e aitse ve o stream etkin değilse etkinleştirilir. Başka bir
+  stream etkinse script durur, değiştirmez.
+- Önerilen ek paketler (zayıf bağımlılıklar) kurulmaz.
+
+6.3 Çalışması için gerekenler
+
+- RHEL 9 sunucu, root yetkisi.
+- Sunucunun, listedeki sürümleri bulunduran depolara erişimi.
+- Komutlar: dnf, rpm, awk, sort, comm, join, flock ve diğer temel komutlar. Eksik olanı script
+  yazar.
+
+6.4 Kullanım
+
+    paket-kur.sh -l LISTE_DOSYASI [--onizleme] [--hic-yukseltme] [-h]
+
+- -l, --liste DOSYA: Paket listesi (yum list installed çıktısı). Zorunludur.
+- --onizleme: Hiçbir paket kurmaz, module stream etkinleştirmez. Ne kurulacağını gösterir. Kayıt
+  dizini yine oluşur.
+- --hic-yukseltme: Kurulu hiçbir paketin yükseltilmesine izin vermez.
+- -h, --help: Yardımı gösterir.
+
+Örnekler:
+
+    bash paket-kur.sh -l websrv01-yumlist.txt --onizleme
+    bash paket-kur.sh -l websrv01-yumlist.txt
+    bash paket-kur.sh -l websrv01-yumlist.txt --hic-yukseltme
+
+6.5 Script'in yaptığı işler (sırasıyla)
+
+1.  Seçenekleri, yetkiyi, gerekli komutları ve işletim sistemini kontrol eder.
+2.  Listeyi okur.
+3.  Listeyi sunucuda kurulu paketlerle karşılaştırır ve paketleri üç gruba ayırır: aynı sürümde
+    zaten kurulu (atlanır), kurulu ama sürümü farklı (dokunulmaz, raporlanır), hiç kurulu değil
+    (kurulacak aday).
+4.  Aday paketler module stream'e aitse gereken stream'i bulur ve etkinleştirir.
+5.  Her aday paketin tam sürümünün depoda olup olmadığına bakar. Olmayanları atlar.
+6.  dnf'e işlemi değişiklik yapmadan planlatır (dnf install --assumeno) ve planı Bölüm 6.2'deki
+    kurallara göre denetler. Kurala uymayan tek bir satır varsa hiçbir şey kurmadan durur.
+7.  Önizleme kipindeyse burada biter.
+8.  Paketleri kurar.
+9.  Kurulumdan sonra kontrol eder: kurulması gereken her paket tam sürümüyle kurulu mu, listede
+    olmayan bir sürüm kurulmuş mu.
+
+6.6 Kayıtlar
+
+Her çalıştırma için /var/log/paket-kur/<tarih-saat>/ dizini oluşur:
+
+  Dosya                         İçerik
+  ----------------------------- ---------------------------------------------------------
+  paket-kur.log                 Bütün adımlar
+  kurulacak.txt                 Kurulacak paketler (tam sürüm)
+  zaten-kurulu.txt              Aynı sürümde zaten kurulu olanlar
+  farkli-surumde-kurulu.txt     Kurulu ama sürümü listeden farklı olanlar (dokunulmadı)
+  depoda-yok.txt                Depoda tam sürümü bulunmayanlar (atlandı)
+  dnf-onizleme.txt              dnf'in işlem planı
+  dnf-plan.tsv                  Plandan çıkarılan işlem listesi
+  kural-ihlali.txt              Planda kurallara uymayan satırlar (varsa)
+  dnf-kurulum.txt               Gerçek kurulum çıktısı
+  rpm-once.txt, rpm-sonra.txt   Kurulumdan önce ve sonra paket durumu
+
+6.7 Çıkış kodları
+
+  ---------------------------------------------------------------------------------------------------
+  Kod        Anlamı
+  ---------- ----------------------------------------------------------------------------------------
+  0          Başarılı (veya yapılacak iş yok)
+
+  1          Kullanım hatası (eksik veya yanlış seçenek)
+
+  2          Ortam sorunu (root değil, komut eksik, RHEL 9 değil, script zaten çalışıyor)
+
+  3          Liste dosyası okunamadı veya içinde geçerli satır yok
+
+  4          dnf işlemi çözemedi (bağımlılık hatası, depo hatası)
+
+  5          dnf'in planı kurallara uymuyor (yeni sürüm, kaldırma, izinsiz yükseltme). Hiçbir şey
+             kurulmadı.
+
+  6          Module stream çakışması (başka bir stream etkin)
+
+  7          dnf kurulumu hata verdi
+
+  8          Kurulum sonrası kontrol başarısız (eksik paket veya beklenmeyen sürüm)
+
+  9          Başarılı, ancak depoda bulunmadığı için atlanan paketler var
+  ---------------------------------------------------------------------------------------------------
+
+Çıkış kodu 9 hata değildir. Atlanan paketler depoda-yok.txt dosyasında yazar.
+
+7. uzak-calistir.sh
+
+7.1 Amaç
+
+Yerel makinede çalışır. paket-kur.sh dosyasını ve paket listesini uzak sunucuya kopyalar, orada
+çalıştırır ve sunucudaki kayıtları bu dizindeki kayitlar/ altına getirir.
+
+7.2 Çalışması için gerekenler
+
+- Yerel makinede ssh, scp ve sha256sum komutları.
+- paket-kur.sh dosyası uzak-calistir.sh ile aynı dizinde olmalıdır.
+- Sunucuya parola sorulmadan, ssh anahtarı ile giriş yapılabilmelidir. Script parola sormaz; giriş
+  yapılamazsa çıkış kodu 22 ile durur.
+- Bağlanılan kullanıcı root olmalıdır (paket-kur.sh root ister, dosyalar /root/paket-kur altına
+  konur).
+
+7.3 Kullanım
+
+    uzak-calistir.sh -s KULLANICI@SUNUCU -l LISTE_DOSYASI
+                     [--onizleme] [--hic-yukseltme] [-h]
+
+- -s, --sunucu: Bağlanılacak sunucu (örnek: root@172.16.210.150). Zorunludur.
+- -l, --liste: Yerel paket listesi dosyası. Zorunludur.
+- --onizleme, --hic-yukseltme: paket-kur.sh script'ine aynen iletilir (Bölüm 6.4).
+- -h, --help: Yardımı gösterir.
+
+Örnekler:
+
+    bash uzak-calistir.sh -s root@172.16.210.150 \
+         -l websrv01-yumlist.txt --onizleme
+    bash uzak-calistir.sh -s root@172.16.210.150 \
+         -l websrv01-yumlist.txt
+
+7.4 Script'in yaptığı işler (sırasıyla)
+
+1.  Seçenekleri, yerel komutları ve dosyaları kontrol eder.
+2.  Sunucuya bağlanılabildiğini kontrol eder.
+3.  Sunucuda /root/paket-kur dizinini hazırlar (yalnızca root okuyabilir).
+4.  paket-kur.sh ve liste dosyasını sunucuya kopyalar. Sunucuda aynı içerik zaten varsa kopyalamaz.
+5.  Sunucuda paket-kur.sh script'ini çalıştırır. Çıktı hem ekrana hem yerel kayıt dosyasına yazılır.
+6.  Sunucudaki kayıt dizinini (/var/log/paket-kur/<tarih-saat>/) yerel makineye kopyalar.
+
+7.5 Kayıtlar
+
+Kayıtlar script'in bulunduğu dizinde tutulur. Script betikler/ dizininde durduğu için yeni kayıtlar
+betikler/kayitlar/ altında oluşur. 24.11.2026 tarihli önceki kayıtlar proje dizinindeki kayitlar/
+altındadır. <sunucu>, -s ile verilen değerin @ işaretinden sonraki kısmıdır.
+
+  Yer                                                İçerik
+  -------------------------------------------------- ------------------------------------------------
+  kayitlar/<sunucu>/uzak-calistir-<tarih-saat>.log   Yerel adımlar ve sunucu çıktısı
+  kayitlar/<sunucu>/<tarih-saat>/                    Sunucudaki kayıt dizininin kopyası (Bölüm 6.6)
+
+7.6 Çıkış kodları
+
+  Kod   Anlamı
+  ----- ------------------------------------------------------------------------
+  0-9   paket-kur.sh çıkış kodu aynen döndürülür (Bölüm 6.7)
+  20    Kullanım hatası
+  21    Yerel komut eksik veya dosya okunamadı
+  22    Sunucuya bağlanılamadı
+  23    Dosyalar sunucuya kopyalanamadı
+  24    paket-kur.sh çıkış kodu 0, ancak sunucudaki kayıtlar geri getirilemedi
+
+Kayıtlar getirilemediğinde paket-kur.sh çıkış kodu 0 değilse o kod döndürülür; 24 yalnızca kod 0
+iken verilir.
+
+8. paket-kur.sh ve uzak-calistir.sh için uyarı
+
+Bu iki script deneme sunucusunda (172.16.210.150) iki kez kullanıldı ve iki seferde de listedeki
+sürümleri doğru kurdu. Bağımsız incelemede yanlış sürüm kurduran bir hata bulunmadı. Ancak aşağıdaki
+zayıflıklar bulundu ve düzeltilmedi. Bu yüzden iki script, önemli (canlı) sunucularda bu haliyle
+kullanılmamalıdır.
+
+- dnf'in planı reddedilirse (çıkış kodu 5), daha önce etkinleştirilen module stream geri alınmaz.
+- Listede aynı modülün iki ayrı stream'i varsa script ilerleyemez.
+- Bilerek kapatılmış (state=disabled) bir modül, sorulmadan etkinleştirilir.
+- Çekirdek gibi birden fazla sürümü yan yana kurulabilen paketlerde, zaten kurulu paketin başka bir
+  sürümü bağımlılık olarak kurulabilir.
+- rpm -qa komutunun hata verip vermediği denetlenmez.
+- ssh bağlantısı koparsa yerel kayıt eksik kalır. Sunucudaki kayıt (/var/log/paket-kur/) tamdır.
+- Kurulum hata verirse (çıkış kodu 7) kurulum sonrası paket durumu kaydedilmez.
+
+offline-repo-hazirla.sh için bilinen sınırlar Bölüm 5.12'dedir.
+
+9. Sürümler ve dosya özetleri
+
+Bu belge aşağıdaki dosyalara göre yazılmıştır. Özet (sha256), dosyanın içeriğinden hesaplanan bir
+değerdir; dosya değişirse özet de değişir. Kontrol için: sha256sum DOSYA_ADI
+
+  Dosya                     Sürüm                sha256 (ilk 16 karakter)
+  ------------------------- -------------------- --------------------------
+  offline-repo-hazirla.sh   5.2                  e9fee1418f81facb
+  paket-kur.sh              sürüm numarası yok   163544c3a79a45ae
+  uzak-calistir.sh          sürüm numarası yok   14dc6a8552988c1c
+
+İlgili diğer dosyalar (yollar proje dizinine göredir):
+
+- eski-surumler/: offline-repo-hazirla.sh dosyasının önceki sürümleri.
+- kaynak/offline_yardimci.py: offline-repo-hazirla.sh içine gömülü Python kodunun kopyası. İkisi
+  aynı olmalıdır.
+- kayitlar/172.16.210.150/: Deneme sunucusundaki çalıştırmaların kayıtları ve örnek çıktılar.
+- oturum-kaydi-20261124.txt: Script'lerin nasıl geliştirildiğinin ve denendiğinin ayrıntılı kaydı.
