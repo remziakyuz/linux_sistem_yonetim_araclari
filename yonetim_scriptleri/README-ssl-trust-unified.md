@@ -5,7 +5,7 @@ container registry vb.) güvenli erişimi **tek adımda** sağlayan iki script:
 
 | Script | Platform | Sürüm | Tarih |
 |---|---|---|---|
-| `ssl-trust-unified.sh` | Linux (RHEL/Fedora/OEL/Rocky/Alma, Debian/Ubuntu, SUSE, Arch, Alpine, Gentoo) | 2.0 | 2026-07-07 |
+| `ssl-trust-unified.sh` | Linux (RHEL/Fedora/OEL/Rocky/Alma, Debian/Ubuntu, SUSE, Arch, Alpine, Gentoo) | 2.1 | 2026-12-14 |
 | `ssl-trust-unified.ps1` | Windows (PowerShell 5.1 ve 7+) | 1.0 | 2026-07-07 |
 
 İki script de aynı iş akışını uygular:
@@ -17,6 +17,8 @@ container registry vb.) güvenli erişimi **tek adımda** sağlayan iki script:
 5. Tarayıcı güvenini ayarlar (Linux: NSS DB'leri, Windows: sertifika deposu + Firefox enterprise-roots)
 6. Java truststore'larına (`cacerts`) import eder
 7. Terminal/CLI kullanıcıları için PEM/CRT/DER/P7B + birleşik bundle üretir
+8. (Yalnızca Linux, `--ad-ldaps`) Microsoft AD sunucusunun LDAPS sertifikasını
+   imzalayan kök CA'yı bulur, parmak izi onaylanırsa kurar ve LDAPS bağlantısını sınar
 
 ---
 
@@ -56,6 +58,46 @@ container registry vb.) güvenli erişimi **tek adımda** sağlayan iki script:
   aynı içerikteyse atlanır, farklıysa `--force` olmadan **dokunulmaz**
   (`--force` ile önce yedek alınır).
 
+### AD LDAPS kök CA ekleme (`--ad-ldaps`, v2.1)
+
+Microsoft AD sunucusu (domain controller, DC) LDAPS portunda (varsayılan 636)
+kendi sertifikasını ve çoğu zaman ara CA'yı gönderir, **kök CA'yı göndermez**.
+Bu yüzden normal `--target` yolu AD için yeterli değildir. `--ad-ldaps` şunları yapar:
+
+1. DC'nin sertifika zincirini 636 portundan alır.
+2. Zinciri sistemin güven listesiyle doğrular. Zaten güveniliyorsa OS trust
+   adımı atlanır (`--force` verilmediyse).
+3. Kök CA'yı sırasıyla şu yerlerde arar:
+   - DC'nin gönderdiği sertifikalar,
+   - `--ad-ca-file` ile verilen dosya (PEM, DER `.cer/.crt` ya da PKCS7 `.p7b`),
+   - sertifikadaki "CA Issuers" (AIA) adresi: yalnızca http/https adresinden,
+     vekil sunucu (proxy) kullanmadan indirilir. `ldap://` adresleri kullanılmaz.
+
+   Her adayın zinciri gerçekten imzaladığı `openssl verify` ile denetlenir.
+4. **Parmak izi onayı:** Kök CA'nın SHA-256 parmak izi `--ad-fingerprint` ile
+   verilen değerle karşılaştırılır. Değer verilmediyse ekranda gösterilir ve
+   `yes` yazılması beklenir. Terminal yoksa ve değer verilmediyse kurulum yapılmaz.
+   Bu adım, araya giren sahte bir sunucunun sertifikasının güvenilir yapılmasını önler.
+   Windows'taki "Thumbprint" alanı SHA-1'dir (40 karakter) ve kabul edilmez;
+   AD tarafında SHA-256 değeri: `certutil -dump kok-ca.cer` ("Cert Hash(sha256)" satırı).
+5. Kurulum: kök CA ve DC'nin göndermediği ara CA'lar **ayrı ayrı** kurulur
+   (OS trust, NSS, Java; container certs.d kullanılmaz). Dosya adı
+   `ad-ldaps_<CN>_<parmak izinin ilk 8 karakteri>.crt` olur. Böylece:
+   - aynı kök CA'yı kullanan bütün DC'ler aynı dosyayı paylaşır,
+   - AD'de yenilenen kök CA (aynı ad, yeni anahtar) eskisinin üzerine yazılmaz.
+6. Son kontrol (gerçek çalışmada, sistem güveni bu DC için ayarlıysa):
+   - `openssl s_client` ile sertifika güvenilir mi ve DC adı sertifikadaki adla aynı mı,
+   - `ldapsearch` kuruluysa LDAPS ile anonim kök kayıt (rootDSE) okuması,
+   - `/etc/openldap/ldap.conf` ve `/etc/ldap/ldap.conf` içinde sistem listesi
+     yerine başka dosya gösteren `TLS_CACERT` ya da denetimi kapatan
+     `TLS_REQCERT never/allow/try` satırı varsa uyarı.
+
+DC adı sertifikadaki tam adla (FQDN) yazılmalıdır. IP adresi ya da kısa ad
+yazılırsa uyarı verilir; sertifikada o ad yoksa son kontrol başarısız olur.
+
+Geri almak için (RHEL): `/etc/pki/ca-trust/source/anchors/ad-ldaps_*.crt`
+dosyasını silin ve `update-ca-trust extract` çalıştırın.
+
 ### Gereksinimler
 
 | Amaç | Gerekli |
@@ -64,6 +106,8 @@ container registry vb.) güvenli erişimi **tek adımda** sağlayan iki script:
 | NSS import | `certutil` → `nss-tools` (RHEL) / `libnss3-tools` (Debian) / `mozilla-nss-tools` (SUSE) / `nss` (Arch) |
 | Java import | `keytool` (JDK ile gelir) |
 | Sistem kurulumu | root veya `sudo` |
+| `--ad-ldaps` AIA indirmesi | `curl` (yoksa uyarı verilir; `--ad-ca-file` kullanılabilir) |
+| `--ad-ldaps` LDAP denemesi | `ldapsearch` -> `openldap-clients` (RHEL) / `ldap-utils` (Debian); yoksa atlanır |
 
 `certutil`/`keytool` yoksa ilgili adım uyarıyla atlanır, script durmaz.
 
@@ -114,6 +158,16 @@ sudo ./ssl-trust-unified.sh --dry-run --target freeipa.sirket.local
 # 10) IPv6 ve şema destekli hedefler
 ./ssl-trust-unified.sh --user-mode --target "[2001:db8::1]:8443"
 ./ssl-trust-unified.sh --user-mode --target https://git.sirket.local
+
+# 11) AD LDAPS kök CA: parmak izi AD ekibinden alınır, iki DC birlikte
+sudo ./ssl-trust-unified.sh --ad-ldaps dc01.sirket.local --ad-ldaps dc02.sirket.local \
+  --ad-fingerprint AB:CD:...:EF
+
+# 12) AD LDAPS: kök CA dosyası AD ekibinden geldi, AIA'dan indirme yapılmaz
+sudo ./ssl-trust-unified.sh --ad-ldaps dc01.sirket.local --ad-ca-file kok-ca.cer --ad-no-download
+
+# 13) AD LDAPS: önce kuru çalışma (parmak izi ve zincir gösterilir, değişiklik yok)
+sudo ./ssl-trust-unified.sh --dry-run --ad-ldaps dc01.sirket.local
 ```
 
 ### Seçenekler
@@ -147,6 +201,16 @@ YEREL CA
   --add-local-ca <dosya>      Yerel CA dosyasını da işle (birden çok kez verilebilir)
   --auto-local-ca             Bilinen yerel CA dosyalarını otomatik ekle
 
+AD LDAPS KÖK CA
+  --ad-ldaps <dc[:port]>      DC'nin tam adı (port yoksa 636). Birden çok kez verilebilir.
+  --ad-ca-file <dosya>        Kök CA (ve varsa ara CA) dosyası: PEM, DER ya da PKCS7.
+                              Birden çok kez verilebilir. Özel anahtar içeren dosya reddedilir.
+  --ad-fingerprint <sha256>   AD ekibinin verdiği kök CA SHA-256 parmak izi. İki nokta,
+                              boşluk, büyük/küçük harf fark etmez. Birden çok verilebilir.
+  --ad-no-download            Sertifikadaki AIA adresinden indirme yapma
+  --yes                       Parmak izi sorusunu sorma, onaylanmış say. Yalnızca parmak
+                              izi başka yoldan karşılaştırıldıysa kullanın.
+
 DİĞER
   --timeout <sn>              openssl s_client bekleme süresi (varsayılan: 12)
   --dry-run                   Analiz et, yapılacakları yaz; KALICI DEĞİŞİKLİK YAPMA
@@ -156,6 +220,20 @@ DİĞER
 ```
 
 Tüm değerli seçenekler `--secenek deger` ve `--secenek=deger` biçimlerini destekler.
+
+### v2.1 değişiklikleri (v2.0 üzerine)
+
+- **[YENİ]** AD LDAPS kök CA ekleme (`--ad-ldaps`, `--ad-ca-file`, `--ad-fingerprint`,
+  `--ad-no-download`, `--yes`). `ad-ldaps-ca-guven.sh` scriptinin özelliği bu scripte
+  alındı ve OS trust dışında NSS ve Java'ya da kurulur; RHEL dışı dağıtımlar da desteklenir.
+- **[YENİ]** AD için son kontrol: `openssl s_client` (güven + ad), `ldapsearch` (rootDSE),
+  `ldap.conf` içindeki `TLS_CACERT` / `TLS_REQCERT` uyarıları.
+- **[BUGFIX]** `cmp` (diffutils) olmayan küçük kurulumlarda (ör. ubi9) aynı içerikli dosya
+  "farklı" sayılıyordu; artık `cmp` yoksa `sha256sum` ile karşılaştırılır.
+- **[BUGFIX]** Root modunda NSS'e ekleme, sertifika dosyası kullanıcının okuyamadığı bir
+  dizindeyse başarısız oluyordu; artık sertifika `certutil`'e standart girdiden verilir.
+- **[BUGFIX]** IPv6 hedeflerde `openssl s_client` adresi köşeli parantezle verilir.
+- **[BUGFIX]** shellcheck uyarıları giderildi.
 
 ### v2.0 değişiklikleri (v1.2 üzerine)
 
@@ -281,6 +359,10 @@ ca-bundle.crt    ca-bundle.pem'in kopyası
 ca-bundle.der    Bundle'daki İLK sertifikanın DER hali (tek sertifika!)
 cas/ca-NN.pem    Her CA sertifikası ayrı dosya (NSS/Java importları bunları kullanır)
 ```
+
+`--ad-ldaps` için `<out>/ad-ldaps_<host_port>/` altında aynı dosyalar üretilir. Farkları:
+`ca-bundle.pem` DC'nin göndermediği ara CA'ları ve kök CA'yı içerir, `ca-bundle.der`
+kök CA'nın DER halidir.
 
 Ek olarak `<out>/` altında:
 

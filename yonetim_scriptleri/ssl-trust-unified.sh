@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# ssl-trust-unified.sh — Kurumsal TLS/SSL güven (trust) dağıtım aracı
+# ssl-trust-unified.sh - Kurumsal TLS/SSL güven (trust) dağıtım aracı
 # ==============================================================================
 # Amaç:
 #   Yerel/kurumsal sertifikalı uygulamalara (FreeIPA, Satellite/Foreman, Git,
@@ -10,18 +10,40 @@
 #     3) OS trust store'a kurar
 #        (RHEL/Fedora/OEL/Rocky/Alma, Debian/Ubuntu, SUSE, Arch, Alpine, Gentoo)
 #     4) Podman/Docker certs.d/<host[:port]>/ca.crt yazar
-#     5) Tarayıcı NSS DB'lerini günceller — Firefox / Chrome / Chromium / Edge /
+#     5) Tarayıcı NSS DB'lerini günceller - Firefox / Chrome / Chromium / Edge /
 #        Brave (snap ve flatpak kurulumları dahil)
-#          → root modunda: tüm kullanıcılar (işlemler DOSYA SAHİBİ kullanıcı
+#          -> root modunda: tüm kullanıcılar (işlemler DOSYA SAHİBİ kullanıcı
 #            kimliğiyle yapılır; sahiplik bozulmaz)
-#          → --user-mode : yalnızca çalışan kullanıcı (sudo GEREKMEZ)
+#          -> --user-mode : yalnızca çalışan kullanıcı (sudo GEREKMEZ)
 #     6) Java truststore'larına CA import eder (keytool)
-#          → sistem JVM'leri, JAVA_HOME, SDKMAN
-#          → RHEL/Debian'da OS trust ile otomatik senkron cacerts atlanır
+#          -> sistem JVM'leri, JAVA_HOME, SDKMAN
+#          -> RHEL/Debian'da OS trust ile otomatik senkron cacerts atlanır
 #     7) Terminal/CLI kullanıcıları için PEM/CRT/DER/P7B + birleşik bundle üretir
+#     8) (--ad-ldaps) Microsoft AD sunucusunun (domain controller, DC) LDAPS
+#        sertifikasını imzalayan kök CA'yı bulur, SHA-256 parmak izi onaylanırsa
+#        yukarıdaki OS trust / NSS / Java adımlarıyla kurar ve sonunda TLS ile
+#        ldapsearch bağlantısını sınar.
 #
-# Sürüm  : 2.0
-# Tarih  : 2026-07-07
+# Sürüm  : 2.1
+# Tarih  : 2026-12-14
+#
+# ÇIKIŞ KODLARI
+#   0  tüm hedefler başarılı
+#   1  kullanım ya da ön koşul hatası (geçersiz seçenek, eksik komut, yetki yok)
+#   2  en az bir hedef başarısız (özette listelenir)
+#
+# v2.1 DEĞİŞİKLİKLERİ (v2.0 üzerine):
+#   [YENİ]    AD LDAPS kök CA ekleme (ad-ldaps-ca-guven.sh scriptinden alındı):
+#             --ad-ldaps, --ad-ca-file, --ad-fingerprint, --ad-no-download, --yes.
+#             AD sunucusu kök CA'yı çoğu zaman göndermez; kök CA sırasıyla sunucu
+#             zincirinde, --ad-ca-file dosyasında ve sertifikadaki "CA Issuers"
+#             (AIA) http/https adresinde aranır. Her adayın zinciri gerçekten
+#             imzaladığı openssl ile denetlenir. Parmak izi onayı olmadan kurulmaz.
+#   [YENİ]    AD için son kontrol: openssl ile sertifika ve sunucu adı doğrulaması,
+#             ldapsearch ile LDAPS kök kayıt (rootDSE) okuması, ldap.conf içindeki
+#             sistem listesini devre dışı bırakan TLS ayarlarının uyarısı.
+#   [BUGFIX]  IPv6 hedeflerde openssl s_client adresi köşeli parantezle verilir.
+#   [BUGFIX]  shellcheck uyarıları giderildi.
 #
 # v2.0 DEĞİŞİKLİKLERİ (v1.2 üzerine):
 #   [GÜVENLİK] eval tamamen kaldırıldı; tüm komutlar argüman dizisiyle çalışır.
@@ -29,7 +51,7 @@
 #             kalıcı hiçbir değişiklik yapılmaz (dosyalar geçici dizinde).
 #   [BUGFIX]  s_client çıktısındaki PEM dışı satırlar chain.pem'e sızmıyor.
 #   [BUGFIX]  Root modunda NSS işlemleri hedef kullanıcı kimliğiyle yapılır
-#             (runuser/sudo -u) — root sahipli cert9.db oluşmaz.
+#             (runuser/sudo -u) - root sahipli cert9.db oluşmaz.
 #   [BUGFIX]  Çoklu sertifikalı bundle'larda certutil/keytool'a sertifikalar
 #             TEK TEK import edilir (önceden yalnız ilki eklenirdi).
 #   [BUGFIX]  ~/.pki/nssdb "her zaman true" koşul hatası düzeltildi.
@@ -57,8 +79,15 @@ shopt -s nullglob
 export LC_ALL=C
 umask 022
 
-VERSION="2.0"
-RELEASE_DATE="2026-07-07"
+VERSION="2.1"
+RELEASE_DATE="2026-12-14"
+
+# AD LDAPS sabitleri
+readonly AD_LDAPS_DEFAULT_PORT=636
+readonly AD_MAX_CHAIN=10           # kök CA'ya giden yolda en fazla bu kadar adım
+readonly AD_AIA_TIMEOUT_SECS=15    # AIA adresinden indirmede en fazla bekleme
+readonly AD_AIA_MAX_BYTES=1048576  # AIA'dan indirilecek dosya en fazla 1 MB
+readonly AD_LDAP_TIMEOUT_SECS=20   # ldapsearch için en fazla bekleme
 
 # ---------- loglama ----------
 log(){  printf '[%s] %s\n'        "$(date +'%F %T')" "$*"; }
@@ -87,6 +116,25 @@ BASE_DOMAIN=""
 PROFILES=()
 SVC_KV=()
 
+# AD LDAPS parametreleri
+AD_TARGETS=()          # --ad-ldaps ile verilen DC'ler
+AD_CA_FILES=()         # --ad-ca-file ile verilen dosyalar
+AD_FINGERPRINTS=()     # --ad-fingerprint değerleri (sonra büyük harf, ayraçsız yapılır)
+AD_DOWNLOAD=1          # 0: AIA adresinden indirme yapılmaz (--ad-no-download)
+ASSUME_YES=0           # 1: parmak izi sorusu sorulmaz, onaylanmış sayılır (--yes)
+# AD LDAPS çalışma değişkenleri
+AD_CA_CERTS=()         # --ad-ca-file içinden çıkan tek tek PEM dosyaları
+AD_CONFIRMED_FPS=()    # bu çalışmada ekranda onaylanan kök CA parmak izleri
+AD_POOL=()             # aday sertifikalar (dosya yolu)
+AD_POOL_SRC=()         # adayın kaynağı: server, file, aia
+AD_POOL_FP=()          # adayın SHA-256 parmak izi
+AD_PATH=()             # sunucu sertifikasından kök CA'ya giden yol (AD_POOL sıraları)
+AD_ROOT=""             # kök CA'nın AD_POOL sırası
+AD_LEAF=""             # sunucunun kendi sertifikası
+AD_SERVER_INTER=""     # sunucunun gönderdiği diğer sertifikalar (tek dosya)
+AD_CONF_CHECKED=0      # ldap.conf kontrolü bir kez yapılır
+VERIFY_ISOLATE=()      # openssl verify: yalnızca verilen dosyaya güvenmek için
+
 OK_TARGETS=()
 FAILED=()
 
@@ -102,6 +150,7 @@ usage(){
   cat <<'EOF'
 Usage:
   ssl-trust-unified.sh [options] --target host[:port] [--target host2 ...]
+  ssl-trust-unified.sh [options] --ad-ldaps dc.domain.local [--ad-ldaps dc2 ...]
 
 MODES
   Default (root/sudo)     : OS trust + Podman/Docker certs.d + Java truststore
@@ -137,6 +186,31 @@ INSTALL OPTIONS
   --auto-local-ca            Automatically add known local CA files
                              (/etc/ipa/ca.crt, katello/foreman-proxy ca.pem ...)
 
+AD LDAPS ROOT CA (Microsoft Active Directory domain controller)
+  --ad-ldaps <dc[:port]>     DC full name (FQDN, as written in its certificate). Port default: 636.
+                             May be given multiple times. The root CA that signed the DC's LDAPS
+                             certificate is found and installed with the steps above
+                             (OS trust, NSS, Java; container certs.d is not used).
+                             The root CA is searched in this order:
+                               1) certificates the DC sends,
+                               2) --ad-ca-file,
+                               3) "CA Issuers" (AIA) http/https address in the certificate
+                                  (downloaded directly, without proxy).
+                             Every candidate must really sign the chain (checked with openssl).
+  --ad-ca-file <path>        Root CA (and intermediate CA if any) file. PEM, DER (.cer/.crt) or
+                             PKCS7 (.p7b). On the Windows CA server: certutil -ca.cert root-ca.cer
+                             May be given multiple times.
+  --ad-fingerprint <sha256>  Expected SHA-256 fingerprint of the root CA, from the AD team.
+                             Colons/spaces allowed, case does not matter. May be given multiple
+                             times (one per root CA). Windows "Thumbprint" is SHA-1 and is refused.
+                             On Windows: certutil -dump root-ca.cer  ("Cert Hash(sha256)" line)
+                             Without it, the fingerprint is shown and you must type "yes".
+  --ad-no-download           Do not download from the AIA address.
+  --yes                      Do not ask for fingerprint approval; accept it. Use only if you
+                             compared the fingerprint another way.
+  After installation each DC is checked: openssl TLS check (trusted + host name matches),
+  ldapsearch LDAPS rootDSE read (if ldapsearch exists), and TLS_* lines in ldap.conf.
+
   --timeout <sec>            openssl s_client wait time (default: 12)
   --dry-run                  Analyze and print what would be done; make NO PERMANENT CHANGES.
   --force                    Back up an existing file with different content and overwrite it.
@@ -146,7 +220,7 @@ INSTALL OPTIONS
 GENERATED FILES (per target, in <out>/<host_port>/):
   chain.pem        The full chain sent by the server
   chain.p7b        PKCS#7 form of the chain (for Java/Windows import)
-  ca-bundle.pem    CA:TRUE certificates (leaf if none) — a .crt copy is also written
+  ca-bundle.pem    CA:TRUE certificates (leaf if none) - a .crt copy is also written
   ca-bundle.der    DER form of the FIRST certificate in the bundle (single certificate!)
   cas/ca-NN.pem    Each CA certificate as a separate file (used by NSS/Java imports)
 Additionally:
@@ -166,11 +240,25 @@ EXAMPLES
 
   # Local CA file:
   ./ssl-trust-unified.sh --user-mode --add-local-ca ~/Downloads/company-ca.pem
+
+  # AD LDAPS root CA, fingerprint given by the AD team:
+  sudo ./ssl-trust-unified.sh --ad-ldaps dc01.company.local --ad-ldaps dc02.company.local \
+       --ad-fingerprint AB:CD:...:EF
+
+  # AD LDAPS, root CA file from the AD team, only OS trust:
+  sudo ./ssl-trust-unified.sh --ad-ldaps dc01.company.local --ad-ca-file root-ca.cer \
+       --no-install-java
+
+EXIT CODES
+  0  all targets succeeded
+  1  usage or prerequisite error
+  2  at least one target failed
 EOF
 }
 
 # ---------- geçici alan ve temizlik ----------
 TMP_ROOT="$(mktemp -d)" || die "Failed to create temporary directory."
+# shellcheck disable=SC2329  # trap ile çağrılır
 cleanup(){ rm -rf "${TMP_ROOT}" 2>/dev/null || true; }
 trap cleanup EXIT
 
@@ -205,7 +293,9 @@ as_user(){
 detect_os_family(){
   local id="" like=""
   if [[ -r /etc/os-release ]]; then
+    # shellcheck source=/dev/null
     id="$(. /etc/os-release 2>/dev/null; echo "${ID:-}")"
+    # shellcheck source=/dev/null
     like="$(. /etc/os-release 2>/dev/null; echo "${ID_LIKE:-}")"
   fi
   case "$id" in
@@ -231,19 +321,20 @@ detect_os_family(){
 sanitize_key(){ printf '%s' "$1" | tr ':[]' '___'; }
 
 # Sonuçları global HOST/PORT'a yazar (alt-kabukta die kaybolmasın diye).
+# kullanım: parse_target <hedef> [port yoksa kullanılacak port, varsayılan 443]
 HOST=""; PORT=""
 parse_target(){
-  local orig="$1" t="$1"
+  local orig="$1" t="$1" defport="${2:-443}"
   t="${t#https://}"; t="${t#tls://}"; t="${t#tcp://}"; t="${t%%/*}"
   HOST=""; PORT=""
   if [[ "$t" == \[*\]* || "$t" == \[*\] ]]; then          # IPv6: [addr] veya [addr]:port
     HOST="${t%%]*}"; HOST="${HOST#[}"
     local rest="${t#*]}"
-    if [[ "$rest" == :* ]]; then PORT="${rest#:}"; else PORT=443; fi
+    if [[ "$rest" == :* ]]; then PORT="${rest#:}"; else PORT="$defport"; fi
   elif [[ "$t" == *:* ]]; then
     HOST="${t%%:*}"; PORT="${t##*:}"
   else
-    HOST="$t"; PORT=443
+    HOST="$t"; PORT="$defport"
   fi
   if [[ -z "$HOST" ]]; then err "Invalid target: ${orig}"; return 1; fi
   if ! [[ "$PORT" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then
@@ -256,12 +347,21 @@ parse_target(){
 }
 
 # ---------- zincir çekme / ayrıştırma ----------
+# openssl -connect için adres: IPv6 adresi köşeli parantezle yazılır ([adres]:port)
+connect_addr(){
+  if [[ "$1" == *:* ]]; then
+    printf '[%s]:%s' "$1" "$2"
+  else
+    printf '%s:%s' "$1" "$2"
+  fi
+}
+
 fetch_chain(){
   # Salt-okuma ağ işlemi: dry-run'da da çalışır (analiz için); diske yalnız
   # EFFECTIVE_OUT altına yazar (dry-run'da geçici dizindir).
   local host="$1" port="$2" out_pem="$3"
   local raw="${TMP_ROOT}/raw-$$-${RANDOM}.txt"
-  local -a cmd=(openssl s_client -showcerts -connect "${host}:${port}")
+  local -a cmd=(openssl s_client -showcerts -connect "$(connect_addr "$host" "$port")")
   # SNI: IP adreslerine servername gönderilmez
   if ! [[ "$host" =~ ^[0-9.]+$ || "$host" == *:* ]]; then
     cmd+=(-servername "$host")
@@ -358,18 +458,35 @@ build_ca_bundle(){
 }
 
 # ---------- güvenli dosya kurulumu (root alanı) ----------
+# İki dosyanın içeriği aynı mı. cmp (diffutils) küçük kurulumlarda (ör. ubi9) yok;
+# o zaman coreutils ile gelen sha256sum kullanılır.
+same_file(){
+  local a="$1" b="$2" ha hb
+  if [[ ! -f "$a" || ! -f "$b" ]]; then
+    return 1
+  fi
+  if have cmp; then
+    cmp -s "$a" "$b" 2>/dev/null
+    return
+  fi
+  ha="$(sha256sum < "$a" 2>/dev/null)" || return 1
+  hb="$(sha256sum < "$b" 2>/dev/null)" || return 1
+  [[ "$ha" == "$hb" ]]
+}
+
 install_file_root(){
   # kullanım: install_file_root <src> <dst> [mode]
   # - içerik aynıysa atla (idempotent)
   # - farklıysa: --force yoksa DOKUNMA; --force ile yedekle + yaz
   local src="$1" dst="$2" mode="${3:-0644}"
-  if [[ -f "$dst" ]] && cmp -s "$src" "$dst" 2>/dev/null; then
+  if same_file "$src" "$dst"; then
     log "  same content, skipped: ${dst}"
     return 0
   fi
   if [[ -f "$dst" ]]; then
     if [[ "$FORCE" -eq 1 ]]; then
-      local b="${dst}.bak.$(date +%s)"
+      local b
+      b="${dst}.bak.$(date +%s)"
       as_root cp -a "$dst" "$b" || { warn "  backup failed: ${dst}"; return 1; }
       log "  backup: ${b}"
     else
@@ -486,7 +603,9 @@ nss_add(){
       as_user "$owner" certutil -D -d "${dbtype}:${dbdir}" -n "$nick" >/dev/null 2>&1 || true
     fi
   fi
-  as_user "$owner" certutil -A -d "${dbtype}:${dbdir}" -n "$nick" -t "CT,," -i "$pem" \
+  # Sertifika standart girdiden verilir: dosyayı bu script (root) okur. Böylece
+  # hedef kullanıcının okuyamadığı dizindeki dosya da eklenebilir.
+  as_user "$owner" certutil -A -d "${dbtype}:${dbdir}" -n "$nick" -t "CT,," -a < "$pem" \
     >/dev/null 2>&1 || warn "    certutil add failed: ${dbdir} (${nick})"
   return 0
 }
@@ -622,7 +741,7 @@ java_stores(){
 }
 
 java_run(){
-  # kullanım: java_run <store> <komut...>  — yazma yetkisine göre çalıştırır
+  # kullanım: java_run <store> <komut...>  - yazma yetkisine göre çalıştırır
   local store="$1"; shift
   if [[ "$DRY_RUN" -eq 1 ]]; then echo "DRY-RUN(java)> $*"; return 0; fi
   if [[ -w "$store" ]]; then
@@ -664,7 +783,7 @@ java_import_dir(){
     fi
     java_run "$store" "$kt" -importcert -noprompt -trustcacerts -alias "$alias" \
       -file "$c" -keystore "$store" -storepass "$JAVA_STOREPASS" >/dev/null 2>&1 || \
-      warn "    keytool import failed: ${store} (${alias}) — is the storepass correct?"
+      warn "    keytool import failed: ${store} (${alias}) - is the storepass correct?"
   done
   return 0
 }
@@ -707,6 +826,476 @@ auto_local_ca(){
   for f in "${cands[@]}"; do
     [[ -f "$f" ]] && LOCAL_CA_FILES+=("$f")
   done
+  return 0
+}
+
+# ---------- AD LDAPS kök CA ----------
+# Microsoft AD sunucusu (DC) LDAPS portunda kök CA'yı çoğu zaman göndermez. Bu
+# bölüm kök CA'yı sunucu zincirinden, --ad-ca-file dosyasından ya da sertifikadaki
+# "CA Issuers" (AIA) http/https adresinden bulur. Her adayın zinciri gerçekten
+# imzaladığı openssl ile denetlenir. Kök CA'nın SHA-256 parmak izi onaylanmadan
+# hiçbir yere kurulmaz: bu, araya giren sahte bir sunucunun sertifikasının
+# güvenilir yapılmasını önler.
+
+# openssl verify yalnızca -CAfile ile verilen dosyaya güvensin, sistem deposunu
+# kullanmasın diye seçenekler hazırlanır. -CApath boş bir dizin verilir (varsayılan
+# dizin okunmaz). -no-CAstore (OpenSSL 3) ve -no_check_time (OpenSSL 1.1+) yalnızca
+# destekleniyorsa eklenir. Tarih burada denetlenmez; süre ayrıca kontrol edilir.
+verify_opts_init(){
+  local help empty="${TMP_ROOT}/empty-capath"
+  mkdir -p "$empty"
+  VERIFY_ISOLATE=(-CApath "$empty")
+  help="$(openssl verify -help 2>&1 || true)"
+  if grep -q -e '-no-CAstore' <<<"$help"; then
+    VERIFY_ISOLATE+=(-no-CAstore)
+  fi
+  if grep -q -e '-no_check_time' <<<"$help"; then
+    VERIFY_ISOLATE+=(-no_check_time)
+  fi
+  return 0
+}
+
+# Parmak izini karşılaştırılabilir biçime getirir: büyük harf, ayraçsız.
+# Baştaki etiket ("sha256 Fingerprint=") ve onaltılık olmayan her karakter silinir.
+fp_normalize(){
+  local v="${1##*=}"
+  printf '%s' "$v" | tr -c -d '0-9A-Fa-f' | tr '[:lower:]' '[:upper:]'
+}
+
+# Ayraçsız parmak izini iki nokta üst üste ile yazar
+fp_show(){ sed 's/../&:/g; s/:$//' <<<"$1"; }
+
+cert_fp(){ fp_normalize "$(openssl x509 -in "$1" -noout -fingerprint -sha256 2>/dev/null)"; }
+cert_subject(){ openssl x509 -in "$1" -noout -subject 2>/dev/null | sed 's/^subject= *//'; }
+cert_issuer(){  openssl x509 -in "$1" -noout -issuer  2>/dev/null | sed 's/^issuer= *//'; }
+cert_cn(){
+  openssl x509 -in "$1" -noout -subject -nameopt multiline 2>/dev/null \
+    | sed -n 's/^ *commonName *= *//p' | head -n 1
+}
+
+# Metni dosya adına uygun hale getirir: küçük harf, harf/rakam dışı -> tire
+name_slug(){
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9' '-' \
+    | tr -s '-' | sed 's/^-//; s/-$//' | cut -c 1-60
+}
+
+# Sertifika dosyasını tek tek PEM dosyalarına ayırır. PEM, DER ya da PKCS7 (PEM
+# ya da DER) kabul eder. kullanım: cert_file_to_dir <girdi> <çıktı dizini>
+# Dönüş: 0 en az bir sertifika çıktı, 1 dosya sertifika değil
+cert_file_to_dir(){
+  local in="$1" dir="$2" pem="$2.all.pem"
+  mkdir -p "$dir"
+  if grep -q -- '-----BEGIN CERTIFICATE-----' "$in" 2>/dev/null; then
+    cp "$in" "$pem"
+  elif openssl x509 -inform DER -in "$in" -out "$pem" 2>/dev/null; then
+    :
+  elif openssl pkcs7 -inform DER -in "$in" -print_certs -out "$pem" 2>/dev/null; then
+    :
+  elif openssl pkcs7 -inform PEM -in "$in" -print_certs -out "$pem" 2>/dev/null; then
+    :
+  else
+    return 1
+  fi
+  split_chain "$pem" "$dir"
+  local -a got=( "$dir"/cert-*.pem )
+  [[ ${#got[@]} -gt 0 ]]
+}
+
+# Sertifika kendi kendini imzalamış mı (konu = veren ve imza kendi anahtarıyla doğru)
+ad_self_signed(){
+  local sh ih
+  sh="$(openssl x509 -in "$1" -noout -subject_hash 2>/dev/null)" || return 1
+  ih="$(openssl x509 -in "$1" -noout -issuer_hash  2>/dev/null)" || return 1
+  if [[ -z "$sh" || "$sh" != "$ih" ]]; then
+    return 1
+  fi
+  openssl verify "${VERIFY_ISOLATE[@]}" -CAfile "$1" "$1" >/dev/null 2>&1
+}
+
+# $2, $1'i imzalamış mı. kullanım: ad_signed_by <sertifika> <imzalayan adayı>
+ad_signed_by(){
+  local ih sh
+  ih="$(openssl x509 -in "$1" -noout -issuer_hash  2>/dev/null)" || return 1
+  sh="$(openssl x509 -in "$2" -noout -subject_hash 2>/dev/null)" || return 1
+  if [[ -z "$ih" || "$ih" != "$sh" ]]; then
+    return 1
+  fi
+  openssl verify "${VERIFY_ISOLATE[@]}" -partial_chain -CAfile "$2" "$1" >/dev/null 2>&1
+}
+
+ad_pool_reset(){
+  AD_POOL=(); AD_POOL_SRC=(); AD_POOL_FP=(); AD_PATH=(); AD_ROOT=""
+  AD_LEAF=""; AD_SERVER_INTER=""
+}
+
+# Adayı havuza ekler; aynı parmak izi varsa eklemez.
+# kullanım: ad_pool_add <dosya> <kaynak>. Dönüş: 0 eklendi, 1 zaten var ya da okunamadı
+ad_pool_add(){
+  local fp i
+  fp="$(cert_fp "$1")"
+  if [[ -z "$fp" ]]; then
+    return 1
+  fi
+  for ((i = 0; i < ${#AD_POOL_FP[@]}; i++)); do
+    if [[ "${AD_POOL_FP[$i]}" == "$fp" ]]; then
+      return 1
+    fi
+  done
+  AD_POOL+=("$1"); AD_POOL_SRC+=("$2"); AD_POOL_FP+=("$fp")
+  return 0
+}
+
+# Havuzda $1 sıralı sertifikayı imzalayanı arar. Çıktı: havuz sırası
+ad_find_issuer(){
+  local idx="$1" i
+  for ((i = 0; i < ${#AD_POOL[@]}; i++)); do
+    if [[ "$i" -ne "$idx" ]] && ad_signed_by "${AD_POOL[$idx]}" "${AD_POOL[$i]}"; then
+      printf '%s' "$i"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Sertifikadaki AIA (CA Issuers) http/https adreslerinden CA sertifikası indirir.
+# ldap:// adresleri kullanılmaz. İndirme vekil sunucu (proxy) olmadan yapılır:
+# bu adresler genelde iç ağdadır.
+# kullanım: ad_aia_download <havuz sırası> <iş dizini>. Dönüş: 0 yeni aday eklendi
+ad_aia_download(){
+  local idx="$1" work="$2" url n=0 added=1 dl c
+  local -a urls=()
+  while IFS= read -r url; do
+    if [[ -n "$url" ]]; then urls+=("$url"); fi
+  done < <(openssl x509 -in "${AD_POOL[$idx]}" -noout -text 2>/dev/null \
+             | sed -n 's/^ *CA Issuers - URI://p')
+  if [[ ${#urls[@]} -eq 0 ]]; then
+    log "    certificate has no CA Issuers (AIA) address"
+    return 1
+  fi
+  for url in "${urls[@]}"; do
+    if ! [[ "$url" =~ ^[Hh][Tt][Tt][Pp][Ss]?:// ]]; then
+      log "    AIA address not used (only http/https is downloaded): ${url}"
+      continue
+    fi
+    if [[ "$AD_DOWNLOAD" -eq 0 ]]; then
+      log "    AIA address skipped because of --ad-no-download: ${url}"
+      continue
+    fi
+    if ! have curl; then
+      warn "    curl not found; could not download AIA address: ${url}"
+      continue
+    fi
+    n=$((n + 1))
+    dl="${work}/aia-${idx}-${n}.bin"
+    log "    downloading: ${url}"
+    if ! curl -fsS --noproxy '*' --proto '=http,https' --proto-redir '=http,https' -L \
+           --max-redirs 3 --max-time "$AD_AIA_TIMEOUT_SECS" --max-filesize "$AD_AIA_MAX_BYTES" \
+           -o "$dl" -- "$url" 2>"${dl}.err"; then
+      warn "    download failed: ${url} ($(head -n 1 "${dl}.err" 2>/dev/null || true))"
+      continue
+    fi
+    if ! cert_file_to_dir "$dl" "${work}/aia-${idx}-${n}"; then
+      warn "    downloaded file is not a certificate: ${url}"
+      continue
+    fi
+    for c in "${work}/aia-${idx}-${n}"/cert-*.pem; do
+      if ad_pool_add "$c" aia; then
+        log "    downloaded: $(cert_subject "$c")"
+        added=0
+      fi
+    done
+  done
+  return "$added"
+}
+
+# Sunucu sertifikasından (havuz sırası 0) kök CA'ya giden yolu kurar.
+# AD_PATH ve AD_ROOT'u doldurur. kullanım: ad_find_root <iş dizini>
+ad_find_root(){
+  local work="$1" cur=0 next step
+  AD_PATH=(0); AD_ROOT=""
+  for ((step = 1; step <= AD_MAX_CHAIN; step++)); do
+    if ad_self_signed "${AD_POOL[$cur]}"; then
+      AD_ROOT="$cur"
+      return 0
+    fi
+    next=""
+    if ! next="$(ad_find_issuer "$cur")"; then
+      next=""
+      log "  issuer not in chain: \"$(cert_issuer "${AD_POOL[$cur]}")\"; checking AIA address"
+      if ad_aia_download "$cur" "$work"; then
+        next="$(ad_find_issuer "$cur")" || next=""
+      fi
+    fi
+    if [[ -z "$next" ]]; then
+      err "  root CA not found: \"$(cert_issuer "${AD_POOL[$cur]}")\" was not sent by the server," \
+          "not in --ad-ca-file and could not be downloaded. Ask the AD team for the root CA" \
+          "(on the CA server: certutil -ca.cert root-ca.cer) and give it with --ad-ca-file."
+      return 1
+    fi
+    AD_PATH+=("$next")
+    cur="$next"
+  done
+  err "  chain did not reach a root CA in ${AD_MAX_CHAIN} steps."
+  return 1
+}
+
+# Sistemin birleşik güven dosyası (update-ca-trust / update-ca-certificates üretir)
+os_trust_bundle(){
+  local f
+  for f in /etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem \
+           /etc/pki/tls/certs/ca-bundle.crt \
+           /etc/ssl/certs/ca-certificates.crt \
+           /var/lib/ca-certificates/ca-bundle.pem \
+           /etc/ssl/ca-bundle.pem \
+           /etc/ssl/cert.pem; do
+    if [[ -s "$f" ]]; then
+      printf '%s\n' "$f"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Sunucu sertifikası sistemin güven dosyasıyla doğrulanıyor mu
+ad_os_trusts_leaf(){
+  local bundle
+  local -a extra=()
+  bundle="$(os_trust_bundle)" || return 1
+  if [[ -s "$AD_SERVER_INTER" ]]; then
+    extra=(-untrusted "$AD_SERVER_INTER")
+  fi
+  openssl verify "${VERIFY_ISOLATE[@]}" -CAfile "$bundle" ${extra[@]+"${extra[@]}"} \
+    "$AD_LEAF" >/dev/null 2>&1
+}
+
+# Kök CA parmak izi onayı. Dönüş: 0 onaylandı, 1 onaylanmadı
+ad_confirm_root(){
+  local fp f ans=""
+  fp="${AD_POOL_FP[$AD_ROOT]}"
+  log "  root CA    : $(cert_subject "${AD_POOL[$AD_ROOT]}")"
+  log "  SHA-256    : $(fp_show "$fp")"
+  if [[ ${#AD_FINGERPRINTS[@]} -gt 0 ]]; then
+    for f in "${AD_FINGERPRINTS[@]}"; do
+      if [[ "$f" == "$fp" ]]; then
+        log "  fingerprint matches the value given with --ad-fingerprint"
+        return 0
+      fi
+    done
+    err "  fingerprint does NOT match any --ad-fingerprint value; nothing installed for this DC." \
+        "A server in between may be answering, or a wrong value was given."
+    return 1
+  fi
+  for f in ${AD_CONFIRMED_FPS[@]+"${AD_CONFIRMED_FPS[@]}"}; do
+    if [[ "$f" == "$fp" ]]; then
+      log "  fingerprint already approved earlier in this run"
+      return 0
+    fi
+  done
+  if [[ "$ASSUME_YES" -eq 1 ]]; then
+    warn "  --ad-fingerprint not given; accepted because of --yes. Compare the value above with the AD team's value."
+    return 0
+  fi
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    warn "  DRY-RUN: --ad-fingerprint not given; a real run will ask for approval. Compare the value above with the AD team's value."
+    return 0
+  fi
+  if [[ ! -t 0 ]]; then
+    err "  --ad-fingerprint not given and no terminal to ask; nothing installed. Run with --ad-fingerprint."
+    return 1
+  fi
+  printf '\nDid you compare this SHA-256 fingerprint with the value from the AD team, and is it the same?\nType "yes" to trust this root CA: ' >&2
+  if ! read -r ans; then
+    ans=""
+  fi
+  if [[ "${ans,,}" == "yes" ]]; then
+    AD_CONFIRMED_FPS+=("$fp")
+    log "  fingerprint approved by the user"
+    return 0
+  fi
+  err "  fingerprint not approved (answer: \"${ans}\"); nothing installed for this DC."
+  return 1
+}
+
+# openssl s_client ile sertifika ve sunucu adı doğrulaması.
+# kullanım: ad_tls_check <host> <port> <güven dosyası>. Dönüş: 0 tamam, 1 sorun
+ad_tls_check(){
+  local host="$1" port="$2" bundle="$3" out line code text
+  local -a cmd=(openssl s_client -connect "$(connect_addr "$host" "$port")" -CAfile "$bundle")
+  if [[ "$host" =~ ^[0-9.]+$ || "$host" == *:* ]]; then
+    cmd+=(-verify_ip "$host")
+  else
+    cmd+=(-servername "$host" -verify_hostname "$host")
+  fi
+  if have timeout; then
+    cmd=(timeout "${TIMEOUT_SECS}s" "${cmd[@]}")
+  fi
+  out="$("${cmd[@]}" </dev/null 2>&1 || true)"
+  line="$(grep -m1 'Verify return code:' <<<"$out" || true)"
+  # openssl s_client, TLS kurulamasa da "Verify return code: 0" yazabilir; bu yüzden
+  # sertifikanın gerçekten gelip gelmediğine de bakılır.
+  if [[ -z "$line" ]] || ! grep -q -e '-----BEGIN CERTIFICATE-----' -e '^Server certificate' <<<"$out"; then
+    err "  TLS check: connection failed, the server sent no certificate"
+    return 1
+  fi
+  code="$(sed -E 's/.*Verify return code: ([0-9]+).*/\1/' <<<"$line")"
+  text="$(sed -E 's/.*Verify return code: [0-9]+ \((.*)\).*/\1/' <<<"$line")"
+  case "$code" in
+    0)
+      log "  TLS check: certificate trusted and host name matches (Verify return code: 0)"
+      return 0 ;;
+    62|64)
+      err "  TLS check: host name does not match the certificate (${code}: ${text})." \
+          "Use the full name (FQDN) written in the certificate, or ask the AD team for a certificate with this name." ;;
+    10)
+      err "  TLS check: server certificate expired (${code}: ${text}). Ask the AD team to renew it." ;;
+    9)
+      err "  TLS check: certificate not yet valid (${code}: ${text}). Check the clocks (chronyc tracking)." ;;
+    2|18|19|20|21)
+      err "  TLS check: this machine does not trust the CA that signed the certificate (${code}: ${text})." ;;
+    *)
+      err "  TLS check failed (${code}: ${text})." ;;
+  esac
+  return 1
+}
+
+# ldapsearch ile LDAPS üzerinden anonim kök kayıt (rootDSE) okur. Ortam
+# değişkenleri ldap.conf ve ldaprc ayarlarının önüne geçer: sistemin güven dosyası
+# verilir ve sertifika zorunlu tutulur. ldap.conf ayrıca ad_ldap_conf_check ile denetlenir.
+# kullanım: ad_ldap_check <host> <port> <güven dosyası>. Dönüş: 0 tamam/atlandı, 1 sertifika sorunu
+ad_ldap_check(){
+  local host="$1" port="$2" bundle="$3" uri out rc
+  local -a cmd=()
+  if ! have ldapsearch; then
+    log "  ldapsearch not found (openldap-clients / ldap-utils); LDAP test skipped"
+    return 0
+  fi
+  if [[ "$host" == *:* ]]; then
+    uri="ldaps://[${host}]:${port}"
+  else
+    uri="ldaps://${host}:${port}"
+  fi
+  if have timeout; then
+    cmd=(timeout "${AD_LDAP_TIMEOUT_SECS}s")
+  fi
+  cmd+=(ldapsearch -LLL -x -o nettimeout=10 -H "$uri" -b "" -s base defaultNamingContext)
+  if out="$(cd / && env -u LDAPTLS_CACERTDIR -u LDAPNOINIT \
+              LDAPTLS_CACERT="$bundle" LDAPTLS_REQCERT=demand \
+              "${cmd[@]}" </dev/null 2>&1)"; then
+    rc=0
+  else
+    rc=$?
+  fi
+  if [[ "$rc" -eq 0 ]]; then
+    log "  ldapsearch: LDAPS connection OK ($(grep -i -m1 '^defaultNamingContext:' <<<"$out" || printf 'rootDSE read'))"
+    return 0
+  fi
+  if grep -q -i -e 'certificate verify failed' -e 'unable to get local issuer' \
+                -e 'self.signed' -e 'hostname' <<<"$out"; then
+    err "  ldapsearch: certificate could not be verified: $(tr '\n' ' ' <<<"$out")"
+    return 1
+  fi
+  if [[ "$rc" -eq 124 ]]; then
+    warn "  ldapsearch: no answer in ${AD_LDAP_TIMEOUT_SECS} seconds (TLS was verified; LDAP did not answer)"
+    return 0
+  fi
+  warn "  ldapsearch failed (exit code ${rc}) without a certificate error: $(tr '\n' ' ' <<<"$out")"
+  return 0
+}
+
+# ldap.conf içinde sistemin güven dosyası yerine başka dosya kullanan ya da
+# sertifika denetimini kapatan ayar var mı. Bir çalışmada bir kez yapılır.
+ad_ldap_conf_check(){
+  local bundle="$1" f key val real_b real_v
+  if [[ "$AD_CONF_CHECKED" -eq 1 ]]; then
+    return 0
+  fi
+  AD_CONF_CHECKED=1
+  real_b="$(readlink -f "$bundle" 2>/dev/null || printf '%s' "$bundle")"
+  for f in /etc/openldap/ldap.conf /etc/ldap/ldap.conf; do
+    if [[ ! -r "$f" ]]; then
+      continue
+    fi
+    while read -r key val _; do
+      case "${key^^}" in
+        TLS_REQCERT)
+          case "${val,,}" in
+            never|allow|try)
+              warn "  ${f}: TLS_REQCERT ${val} - LDAP programs do not reject a wrong certificate. Recommended: TLS_REQCERT demand" ;;
+            *)
+              log "  ${f}: TLS_REQCERT ${val}" ;;
+          esac ;;
+        TLS_CACERT)
+          real_v="$(readlink -f "$val" 2>/dev/null || printf '%s' "$val")"
+          if [[ "$real_v" == "$real_b" ]]; then
+            log "  ${f}: TLS_CACERT points to the system trust file (OK)"
+          else
+            warn "  ${f}: TLS_CACERT ${val} - LDAP programs use this file instead of the system trust file;" \
+                 "the AD root CA is not in it. Recommended: TLS_CACERT ${bundle}"
+          fi ;;
+        TLS_CACERTDIR)
+          log "  ${f}: TLS_CACERTDIR ${val} (CA files in this directory are also used)" ;;
+      esac
+    done < <(grep -E -i '^[[:space:]]*TLS_(CACERT|CACERTDIR|REQCERT)[[:space:]]' "$f" || true)
+  done
+  return 0
+}
+
+# Kurulumdan sonra DC'ye TLS ve ldapsearch ile bağlanır. Dönüş: 0 tamam, 1 sorun
+ad_post_checks(){
+  local host="$1" port="$2" bundle rc=0
+  if ! bundle="$(os_trust_bundle)"; then
+    warn "  system trust file not found; final check skipped"
+    return 0
+  fi
+  log "  final check with the system trust file: ${bundle}"
+  if ! ad_tls_check "$host" "$port" "$bundle"; then
+    rc=1
+  fi
+  if ! ad_ldap_check "$host" "$port" "$bundle"; then
+    rc=1
+  fi
+  ad_ldap_conf_check "$bundle"
+  return "$rc"
+}
+
+# --ad-ca-file dosyalarını bir kez okur, tek tek PEM'lere ayırır (AD_CA_CERTS)
+ad_load_ca_files(){
+  local f n=0 c
+  for f in ${AD_CA_FILES[@]+"${AD_CA_FILES[@]}"}; do
+    n=$((n + 1))
+    # Kurulan dosyayı herkes okuyabilir: özel anahtar oraya gitmemeli
+    if grep -q -E -- '-----BEGIN [A-Z ]*PRIVATE KEY-----' "$f" 2>/dev/null; then
+      die "--ad-ca-file contains a PRIVATE KEY; nothing done. Ask the AD team for the root CA certificate only: $f"
+    fi
+    if ! cert_file_to_dir "$f" "${TMP_ROOT}/adca-${n}"; then
+      die "--ad-ca-file is not a PEM, DER or PKCS7 certificate: $f"
+    fi
+    for c in "${TMP_ROOT}/adca-${n}"/cert-*.pem; do
+      if ! openssl x509 -in "$c" -noout 2>/dev/null; then
+        die "--ad-ca-file contains a broken certificate: $f"
+      fi
+      AD_CA_CERTS+=("$c")
+    done
+    log "--ad-ca-file: $(find "${TMP_ROOT}/adca-${n}" -name 'cert-*.pem' | wc -l) certificate(s) read from ${f}"
+  done
+  return 0
+}
+
+# --ad-fingerprint değerlerini düzeltir ve denetler
+ad_check_fingerprints(){
+  local -a fixed=()
+  local v
+  for v in ${AD_FINGERPRINTS[@]+"${AD_FINGERPRINTS[@]}"}; do
+    v="$(fp_normalize "$v")"
+    if [[ "$v" =~ ^[0-9A-F]{40}$ ]]; then
+      die "--ad-fingerprint has 40 characters: this is SHA-1 (Windows Thumbprint). SHA-256 (64 hex characters) is needed. On Windows: certutil -dump root-ca.cer, \"Cert Hash(sha256)\" line."
+    fi
+    if ! [[ "$v" =~ ^[0-9A-F]{64}$ ]]; then
+      die "--ad-fingerprint must be SHA-256 (64 hex characters; the given value has ${#v})."
+    fi
+    fixed+=("$v")
+  done
+  AD_FINGERPRINTS=(${fixed[@]+"${fixed[@]}"})
   return 0
 }
 
@@ -821,6 +1410,20 @@ while [[ $# -gt 0 ]]; do
     --add-local-ca)     req_val "$1" "${2:-}"; [[ -f "$2" ]] || die "CA file not found: $2"; LOCAL_CA_FILES+=("$2"); shift 2;;
     --add-local-ca=*)   _f="${1#*=}"; [[ -f "$_f" ]] || die "CA file not found: $_f"; LOCAL_CA_FILES+=("$_f"); shift;;
     --auto-local-ca)    AUTO_LOCAL_CA=1; shift;;
+    --ad-ldaps)         req_val "$1" "${2:-}"; AD_TARGETS+=("$2"); shift 2;;
+    --ad-ldaps=*)       AD_TARGETS+=("${1#*=}"); shift;;
+    --ad-ca-file)
+      req_val "$1" "${2:-}"
+      [[ -f "$2" && -r "$2" ]] || die "--ad-ca-file not found or not readable: $2"
+      AD_CA_FILES+=("$2"); shift 2;;
+    --ad-ca-file=*)
+      _f="${1#*=}"
+      [[ -f "$_f" && -r "$_f" ]] || die "--ad-ca-file not found or not readable: $_f"
+      AD_CA_FILES+=("$_f"); shift;;
+    --ad-fingerprint)   req_val "$1" "${2:-}"; AD_FINGERPRINTS+=("$2"); shift 2;;
+    --ad-fingerprint=*) AD_FINGERPRINTS+=("${1#*=}"); shift;;
+    --ad-no-download)   AD_DOWNLOAD=0; shift;;
+    --yes)              ASSUME_YES=1; shift;;
     --timeout)
       req_val "$1" "${2:-}"
       [[ "$2" =~ ^[0-9]+$ ]] || die "--timeout must be numeric: $2"
@@ -851,11 +1454,23 @@ fi
 [[ "$AUTO_LOCAL_CA" -eq 1 ]] && auto_local_ca
 expand_profiles
 
-if [[ ${#TARGETS[@]} -eq 0 && ${#LOCAL_CA_FILES[@]} -eq 0 ]]; then
-  die "At least one --target or --add-local-ca/--auto-local-ca is required."
+if [[ ${#TARGETS[@]} -eq 0 && ${#LOCAL_CA_FILES[@]} -eq 0 && ${#AD_TARGETS[@]} -eq 0 ]]; then
+  die "At least one --target, --ad-ldaps or --add-local-ca/--auto-local-ca is required."
 fi
 
-# root değil + user-mode değil + kurulum isteniyor → sudo şart
+# AD seçenekleri yalnızca --ad-ldaps ile anlamlıdır
+if [[ ${#AD_TARGETS[@]} -eq 0 ]]; then
+  if [[ ${#AD_CA_FILES[@]} -gt 0 || ${#AD_FINGERPRINTS[@]} -gt 0 || \
+        "$AD_DOWNLOAD" -eq 0 || "$ASSUME_YES" -eq 1 ]]; then
+    die "--ad-ca-file, --ad-fingerprint, --ad-no-download and --yes are used only with --ad-ldaps."
+  fi
+else
+  ad_check_fingerprints
+  verify_opts_init
+  ad_load_ca_files
+fi
+
+# root değil + user-mode değil + kurulum isteniyor -> sudo şart
 if [[ "$IS_ROOT" -eq 0 && "$USER_MODE" -eq 0 && "$DRY_RUN" -eq 0 ]]; then
   if [[ "$INSTALL_SYSTEM" -eq 1 || "$INSTALL_CONTAINERS" -eq 1 || \
         "$INSTALL_NSS" -eq 1    || "$INSTALL_JAVA" -eq 1 ]]; then
@@ -873,7 +1488,7 @@ fi
 mkdir -p "$EFFECTIVE_OUT" || die "Failed to create output directory: ${EFFECTIVE_OUT}"
 
 if [[ "$USER_MODE" -eq 1 ]]; then
-  log "*** USER MODE — sudo NOT required ***"
+  log "*** USER MODE - sudo NOT required ***"
   log "    Only browser NSS DBs under ${HOME} and user Java installations will be updated."
   ensure_certutil || true
 fi
@@ -902,14 +1517,14 @@ process_target(){
   log "Target: ${host}:${port}"
   log "  fetching certificate chain..."
   if ! fetch_chain "$host" "$port" "$chain"; then
-    warn "  failed to fetch chain (${host}:${port}) — skipped"
+    warn "  failed to fetch chain (${host}:${port}) - skipped"
     FAILED+=("$target")
     return 0
   fi
 
   log "  building ca-bundle"
   if ! build_ca_bundle "$chain" "$cabundle" "$cas_dir"; then
-    warn "  failed to build ca-bundle (${host}:${port}) — skipped"
+    warn "  failed to build ca-bundle (${host}:${port}) - skipped"
     FAILED+=("$target")
     return 0
   fi
@@ -966,7 +1581,7 @@ process_local_ca(){
     collect_ca "$c"
   done
   if [[ "$i" -eq 0 ]]; then
-    warn "  no PEM certificate found: ${f} — skipped"
+    warn "  no PEM certificate found: ${f} - skipped"
     FAILED+=("$f")
     return 0
   fi
@@ -992,40 +1607,238 @@ process_local_ca(){
   return 0
 }
 
+# ---------- AD LDAPS işleme ----------
+# Bir DC için: zinciri al, kök CA'yı bul, parmak izini onaylat, dosyaları üret,
+# OS trust / NSS / Java'ya kur, son kontrolü yap.
+process_ad_ldaps(){
+  local target="$1"
+  if ! parse_target "$target" "$AD_LDAPS_DEFAULT_PORT"; then
+    FAILED+=("$target")
+    return 0
+  fi
+  local host="$HOST" port="$PORT"
+  local key tdir work chain cas_dir bundle slug name nick one c i n=0 already=0
+  local -a scerts=()
+  key="$(connect_addr "$host" "$port")"
+  tdir="${EFFECTIVE_OUT}/ad-ldaps_$(sanitize_key "$key")"
+  work="${TMP_ROOT}/ad-$(sanitize_key "$key")-${RANDOM}"
+  mkdir -p "$tdir" "$work"
+  chain="${tdir}/chain.pem"
+  cas_dir="${tdir}/cas"
+  bundle="${tdir}/ca-bundle.pem"
+
+  log "AD LDAPS: ${key}"
+  if [[ "$host" =~ ^[0-9.]+$ || "$host" == *:* ]]; then
+    warn "  DC is given as an IP address; the host name check fails unless the certificate contains this IP. Use the full name (FQDN)."
+  elif [[ "$host" != *.* ]]; then
+    warn "  DC is given as a short name; use the full name (FQDN) written in the certificate."
+  fi
+
+  log "  fetching certificate chain..."
+  if ! fetch_chain "$host" "$port" "$chain"; then
+    warn "  failed to fetch chain (${key}): name not resolved, port closed, or LDAPS not enabled on this DC - skipped"
+    FAILED+=("$target")
+    return 0
+  fi
+  split_chain "$chain" "${work}/server"
+  scerts=( "${work}/server"/cert-*.pem )
+  if [[ ${#scerts[@]} -eq 0 ]] || ! openssl x509 -in "${scerts[0]}" -noout 2>/dev/null; then
+    warn "  the server certificate could not be read - skipped"
+    FAILED+=("$target")
+    return 0
+  fi
+
+  # Aday havuzu: önce sunucunun gönderdikleri (ilk sertifika sunucunun kendisi)
+  ad_pool_reset
+  AD_LEAF="${scerts[0]}"
+  AD_SERVER_INTER="${work}/server-inter.pem"
+  : > "$AD_SERVER_INTER"
+  for ((i = 0; i < ${#scerts[@]}; i++)); do
+    c="${scerts[$i]}"
+    log_cert_line "$c"
+    ad_pool_add "$c" server || true
+    if [[ "$i" -gt 0 ]]; then
+      cat "$c" >> "$AD_SERVER_INTER"
+    fi
+  done
+  log "  server sent ${#scerts[@]} certificate(s)"
+  for c in ${AD_CA_CERTS[@]+"${AD_CA_CERTS[@]}"}; do
+    ad_pool_add "$c" file || true
+  done
+
+  if ad_os_trusts_leaf; then
+    already=1
+    log "  the system trust store already trusts this DC certificate"
+  fi
+
+  log "  searching root CA"
+  if ! ad_find_root "$work"; then
+    if [[ "$already" -eq 1 ]]; then
+      warn "  root CA could not be obtained; system trust is already OK, but NSS/Java could not be updated for this DC. Give the root CA with --ad-ca-file."
+      if [[ "$DRY_RUN" -eq 0 ]] && ! ad_post_checks "$host" "$port"; then
+        FAILED+=("$target")
+        return 0
+      fi
+      OK_TARGETS+=("$target")
+      return 0
+    fi
+    FAILED+=("$target")
+    return 0
+  fi
+
+  for i in "${AD_PATH[@]}"; do
+    case "${AD_POOL_SRC[$i]}" in
+      server) c="sent by server" ;;
+      file)   c="--ad-ca-file" ;;
+      aia)    c="downloaded from AIA" ;;
+      *)      c="${AD_POOL_SRC[$i]}" ;;
+    esac
+    if [[ "$i" -eq 0 ]]; then
+      log "  chain: server certificate: $(cert_subject "${AD_POOL[$i]}")"
+    elif [[ "$i" -eq "$AD_ROOT" ]]; then
+      log "  chain: root CA (${c}): $(cert_subject "${AD_POOL[$i]}")"
+    else
+      log "  chain: intermediate CA (${c}): $(cert_subject "${AD_POOL[$i]}")"
+    fi
+  done
+  if [[ "$AD_ROOT" -eq 0 ]]; then
+    warn "  the server certificate is self-signed (no CA). The certificate itself will be trusted; run this again every time it is renewed on the DC."
+  elif ! is_ca "${AD_POOL[$AD_ROOT]}"; then
+    warn "  the root certificate has no CA:TRUE mark. Check with the AD team."
+  fi
+  if [[ "${AD_POOL_SRC[$AD_ROOT]}" != "server" ]]; then
+    log_cert_line "${AD_POOL[$AD_ROOT]}"
+  fi
+  if ! openssl x509 -in "${AD_POOL[$AD_ROOT]}" -noout -checkend 0 >/dev/null 2>&1; then
+    err "  the root CA has expired; not installed. Tell the AD team."
+    FAILED+=("$target")
+    return 0
+  fi
+
+  if ! ad_confirm_root; then
+    FAILED+=("$target")
+    return 0
+  fi
+
+  # Kurulacak içerik: sunucunun göndermediği ara CA'lar + kök CA (sona).
+  # İstemciler eksik ara CA'yı kendileri indirmez; bu yüzden onlar da eklenir.
+  mkdir -p "$cas_dir"
+  rm -f "$cas_dir"/ca-*.pem
+  : > "$bundle"
+  for i in "${AD_PATH[@]}"; do
+    if [[ "$i" -ne 0 && "$i" -ne "$AD_ROOT" && "${AD_POOL_SRC[$i]}" != "server" ]]; then
+      warn "  the server does not send the intermediate CA; it is added too: $(cert_subject "${AD_POOL[$i]}"). Ask the AD team to make the DC send the full chain."
+      n=$((n + 1))
+      openssl x509 -in "${AD_POOL[$i]}" -out "$(printf '%s/ca-%02d.pem' "$cas_dir" "$n")"
+    fi
+  done
+  n=$((n + 1))
+  openssl x509 -in "${AD_POOL[$AD_ROOT]}" -out "$(printf '%s/ca-%02d.pem' "$cas_dir" "$n")"
+  for c in "$cas_dir"/ca-*.pem; do
+    cat "$c" >> "$bundle"
+    collect_ca "$c"
+  done
+  cp "$bundle" "${tdir}/ca-bundle.crt"
+  openssl x509 -in "${AD_POOL[$AD_ROOT]}" -outform der -out "${tdir}/ca-bundle.der" 2>/dev/null || true
+  openssl crl2pkcs7 -nocrl -certfile "$chain" -out "${tdir}/chain.p7b" 2>/dev/null || true
+
+  # Her CA ayrı kurulur. Ad: ad-ldaps_<CN>_<parmak izinin ilk 8 karakteri>.
+  # Böylece aynı kök CA'yı kullanan bütün DC'ler aynı dosyayı paylaşır (tek kurulum),
+  # eksik ara CA ayrı dosyaya gider, AD'de yenilenen kök CA (aynı CN, yeni anahtar)
+  # eskisinin üzerine yazılmaz, yanına eklenir.
+  if [[ "$INSTALL_SYSTEM" -eq 1 && "$already" -eq 1 && "$FORCE" -eq 0 ]]; then
+    log "  OS trust: already trusted, skipped (use --force to install anyway)"
+  fi
+  for c in "$cas_dir"/ca-*.pem; do
+    slug="$(name_slug "$(cert_cn "$c")")"
+    name="ad-ldaps_${slug:-ca}_$(cert_fp "$c" | cut -c 1-8 | tr '[:upper:]' '[:lower:]')"
+    nick="CA-${name}"
+    one="${work}/one-${name}"
+    mkdir -p "$one"
+    cp "$c" "${one}/ca-01.pem"
+    log "  CA: $(cert_subject "$c") -> ${name}"
+    if [[ "$INSTALL_SYSTEM" -eq 1 ]] && [[ "$already" -eq 0 || "$FORCE" -eq 1 ]]; then
+      log "  installing OS trust"
+      install_system_trust "$c" "$name"
+    fi
+    if [[ "$INSTALL_NSS" -eq 1 ]]; then
+      if [[ "$USER_MODE" -eq 1 ]]; then
+        install_current_user_nss "$one" "$nick"
+      else
+        log "  NSS import (all users)"
+        install_all_users_nss "$one" "$nick"
+      fi
+    fi
+    if [[ "$INSTALL_JAVA" -eq 1 ]]; then
+      install_java "$one" "$nick"
+    fi
+  done
+
+  # Son kontrol: yalnızca gerçek çalışmada ve sistem güveni bu DC için ayarlıysa
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log "  DRY-RUN: final TLS/ldapsearch check skipped"
+  elif [[ "$already" -eq 1 ]] || [[ "$INSTALL_SYSTEM" -eq 1 && "$USER_MODE" -eq 0 ]]; then
+    if [[ "$already" -eq 0 ]] && ! ad_os_trusts_leaf; then
+      err "  installed, but the DC certificate is still not verified by the system trust store."
+      FAILED+=("$target")
+      return 0
+    fi
+    if ! ad_post_checks "$host" "$port"; then
+      FAILED+=("$target")
+      return 0
+    fi
+  else
+    log "  system trust not changed (--user-mode / --no-install-system); final TLS/ldapsearch check skipped"
+  fi
+
+  OK_TARGETS+=("$target")
+  log "  done: ${key}"
+  return 0
+}
+
 # ---------- Tekilleştirme ----------
 dedup_list(){
-  # stdin: satırlar → stdout: sıra korunarak benzersiz satırlar
+  # stdin: satırlar -> stdout: sıra korunarak benzersiz satırlar
   awk '!seen[$0]++'
 }
 
 dedup_targets(){
-  local -a out=()
+  local -a uniq=()
   local t
   while IFS= read -r t; do
-    [[ -n "$t" ]] && out+=("$t")
+    if [[ -n "$t" ]]; then uniq+=("$t"); fi
   done < <(printf '%s\n' ${TARGETS[@]+"${TARGETS[@]}"} | dedup_list)
-  TARGETS=(${out[@]+"${out[@]}"})
+  TARGETS=(${uniq[@]+"${uniq[@]}"})
 }
 
 dedup_local_cas(){
-  local -a out=()
+  local -a uniq=()
   local f
   while IFS= read -r f; do
-    [[ -n "$f" ]] && out+=("$f")
+    if [[ -n "$f" ]]; then uniq+=("$f"); fi
   done < <(printf '%s\n' ${LOCAL_CA_FILES[@]+"${LOCAL_CA_FILES[@]}"} | dedup_list)
-  LOCAL_CA_FILES=(${out[@]+"${out[@]}"})
+  LOCAL_CA_FILES=(${uniq[@]+"${uniq[@]}"})
+}
+
+dedup_ad_targets(){
+  local -a uniq=()
+  local t
+  while IFS= read -r t; do
+    if [[ -n "$t" ]]; then uniq+=("$t"); fi
+  done < <(printf '%s\n' ${AD_TARGETS[@]+"${AD_TARGETS[@]}"} | dedup_list)
+  AD_TARGETS=(${uniq[@]+"${uniq[@]}"})
 }
 
 # ---------- Son çıktılar ----------
 write_env_hints(){
   local bundle="$1" out="${EFFECTIVE_OUT}/env-hints.sh"
   cat > "$out" <<EOF
-# Generated by ssl-trust-unified ${VERSION} — $(date +'%F %T')
+# Generated by ssl-trust-unified ${VERSION} - $(date +'%F %T')
 # Environment variable suggestions for terminal/CLI tools (source at your own discretion):
 #
 #   source "${out}"
 #
-# NODE_EXTRA_CA_CERTS  : EXTRA CA for Node.js (added on top of system CAs — safe)
+# NODE_EXTRA_CA_CERTS  : EXTRA CA for Node.js (added on top of system CAs - safe)
 export NODE_EXTRA_CA_CERTS="${bundle}"
 #
 # The following REPLACE the system CA stores; enable only if really needed:
@@ -1050,8 +1863,13 @@ finalize_outputs(){
 # ---------- Ana akış ----------
 dedup_targets
 dedup_local_cas
+dedup_ad_targets
+if [[ ${#AD_TARGETS[@]} -gt 0 ]]; then
+  log "AD LDAPS: ${#AD_TARGETS[@]} DC(s) | --ad-ca-file: ${#AD_CA_FILES[@]} | --ad-fingerprint: ${#AD_FINGERPRINTS[@]} | AIA download: ${AD_DOWNLOAD}"
+fi
 
 for t in ${TARGETS[@]+"${TARGETS[@]}"};        do process_target  "$t"; done
+for t in ${AD_TARGETS[@]+"${AD_TARGETS[@]}"};  do process_ad_ldaps "$t"; done
 for f in ${LOCAL_CA_FILES[@]+"${LOCAL_CA_FILES[@]}"}; do process_local_ca "$f"; done
 
 finalize_outputs

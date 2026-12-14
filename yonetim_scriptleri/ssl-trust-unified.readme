@@ -31,6 +31,14 @@ sudo ./ssl-trust-unified.sh --all --from-file targets.txt
 4) Makinede var olan (FreeIPA / Katello / Foreman Proxy) CA dosyalarını da otomatik ekle
 sudo ./ssl-trust-unified.sh --all --auto-local-ca
 
+5) Microsoft AD sunucusunun (DC) LDAPS kök CA'sını ekle (v2.1)
+Parmak izi AD ekibinden alınır (Windows'ta: certutil -dump kok-ca.cer, "Cert Hash(sha256)" satırı):
+sudo ./ssl-trust-unified.sh --ad-ldaps dc01.example.com --ad-ldaps dc02.example.com \
+  --ad-fingerprint AB:CD:...:EF
+Kök CA dosyası AD ekibinden geldiyse:
+sudo ./ssl-trust-unified.sh --ad-ldaps dc01.example.com --ad-ca-file kok-ca.cer
+Ayrıntı: README-ssl-trust-unified.md, "AD LDAPS kök CA ekleme" bölümü.
+
 Çıktı dosyaları (tarayıcı import için)
 
 Her target için şuraya yazar:
